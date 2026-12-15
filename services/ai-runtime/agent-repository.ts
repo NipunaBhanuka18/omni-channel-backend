@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { docClient } from "../../agents/utils/dynamo-client";
-import { GetCommand, PutCommand, UpdateCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand, UpdateCommand, QueryCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { AgentConfig, PublicMapping, ConversationSession, ChatMessage } from "./types";
 
 export class AgentRepository {
@@ -203,6 +203,83 @@ export class AgentRepository {
 
     this.inMemoryMappings.set(cleanKey, mapping);
     return mapping;
+  }
+
+  async unpublishAgent(tenantId: string, agentId: string): Promise<AgentConfig | null> {
+    const existingAgent = await this.getAgent(tenantId, agentId);
+    if (!existingAgent) return null;
+
+    existingAgent.status = "DRAFT";
+    existingAgent.deploymentStatus = "NOT_DEPLOYED";
+    existingAgent.updatedAt = new Date().toISOString();
+    await this.saveAgent(existingAgent);
+
+    if (existingAgent.publicAgentKey) {
+      const cleanKey = existingAgent.publicAgentKey.trim().toLowerCase();
+      this.inMemoryMappings.delete(cleanKey);
+      try {
+        await docClient.send(
+          new DeleteCommand({
+            TableName: "omni-channel-public-mappings",
+            Key: { publicAgentKey: cleanKey },
+          })
+        );
+      } catch {
+        // Fallback
+      }
+    }
+    return existingAgent;
+  }
+
+  async deleteAgent(tenantId: string, agentId: string): Promise<boolean> {
+    const existing = await this.getAgent(tenantId, agentId);
+    if (!existing) return false;
+
+    if (existing.publicAgentKey) {
+      this.inMemoryMappings.delete(existing.publicAgentKey.trim().toLowerCase());
+    }
+    this.inMemoryAgents.delete(`${tenantId}#${agentId}`);
+    try {
+      await docClient.send(
+        new DeleteCommand({
+          TableName: "omni-channel-agent-configs",
+          Key: { tenantId, agentId },
+        })
+      );
+    } catch {
+      // Fallback
+    }
+    return true;
+  }
+
+  listSessionsByTenant(tenantId: string): ConversationSession[] {
+    const out: ConversationSession[] = [];
+    for (const s of this.inMemorySessions.values()) {
+      if (s.tenantId === tenantId) out.push(s);
+    }
+    return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+
+  async updateSessionStatus(sessionId: string, status: ConversationSession["status"]): Promise<void> {
+    const now = Math.floor(Date.now() / 1000);
+    const session = this.inMemorySessions.get(sessionId);
+    if (session) {
+      session.status = status;
+      session.updatedAt = now;
+    }
+    try {
+      await docClient.send(
+        new UpdateCommand({
+          TableName: "omni-channel-conversations",
+          Key: { sessionId, itemKey: "META" },
+          UpdateExpression: "SET #status = :st, updatedAt = :ua",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: { ":st": status, ":ua": now },
+        })
+      );
+    } catch {
+      // Fallback
+    }
   }
 
   async getMapping(publicAgentKey: string): Promise<PublicMapping | null> {

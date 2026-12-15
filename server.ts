@@ -30,6 +30,18 @@ import { createCognitoJwtVerifierFromEnv } from "./services/auth/cognito-jwt-ver
 import { verifyPassword, hashPassword } from "./services/auth/password-hashing";
 import { BoundedRateLimiter, createRateLimitMiddleware } from "./services/auth/bounded-rate-limiter";
 import { redactRegistrationCredentials } from "./services/onboarding/registration-privacy";
+import { offlineReply } from "./services/agent-preview/offline-preview";
+import { LocalModelError, replyWithLocalModel } from "./services/agent-preview/llama-runtime";
+
+export interface AgentPreviewRuntime {
+  respond(input: {
+    tenantId: string;
+    agentId: string;
+    modelId: string;
+    systemPrompt: string;
+    message: string;
+  }): Promise<string>;
+}
 
 // Enable mock authorization for local development environment
 if (process.env.NODE_ENV !== "production") {
@@ -1462,12 +1474,39 @@ app.post(["/v1/public/sessions/:sessionId/feedback", "/api/public/sessions/:sess
 // 6B. ADMIN AGENTS, KBS & TOOLS MANAGEMENT
 // ==========================================
 
+const agentPreviewLimiter = new BoundedRateLimiter({
+  maxRequests: 20,
+  windowMs: 60_000,
+  maxTrackedKeys: 2048,
+});
+
+function getLocalPreviewMode(): "guided" | "local-model" {
+  const modelPath = process.env.OMNI_PREVIEW_GGUF?.trim();
+  const executablePath = process.env.OMNI_LLAMA_CLI?.trim();
+  return modelPath && executablePath ? "local-model" : "guided";
+}
+
+function validatePreviewFaq(rawFaq: unknown): Array<{ question: string; answer: string }> | null {
+  if (rawFaq === undefined) return [];
+  if (!Array.isArray(rawFaq)) return null;
+  const cleaned: Array<{ question: string; answer: string }> = [];
+  for (const entry of rawFaq) {
+    if (!entry || typeof entry !== "object") return null;
+    const q = typeof (entry as any).question === "string" ? (entry as any).question.trim() : "";
+    const a = typeof (entry as any).answer === "string" ? (entry as any).answer.trim() : "";
+    if (!q || !a) return null;
+    cleaned.push({ question: q.slice(0, 500), answer: a.slice(0, 2000) });
+  }
+  return cleaned;
+}
+
 // List or create agents for authenticated company
 app.get(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requireCompanyAdmin, async (req, res) => {
   const tenantId = req.authorizedTenantId!;
   const agents = await agentRepository.listAgents(tenantId);
   return res.json({
     success: true,
+    tenantId,
     items: agents,
   });
 });
@@ -1475,6 +1514,13 @@ app.get(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...require
 app.post(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requireCompanyAdmin, async (req, res) => {
   const tenantId = req.authorizedTenantId!;
   const body = req.body || {};
+  if (body.tenantId && body.tenantId !== tenantId) {
+    return res.status(403).json({ success: false, error: "Tenant mismatch in agent payload" });
+  }
+  const validatedFaq = validatePreviewFaq(body.previewFaq);
+  if (validatedFaq === null) {
+    return res.status(400).json({ success: false, error: "Each previewFaq item must include both question and answer" });
+  }
   const agentId = body.agentId || `agent-${tenantId}-${Date.now().toString(36)}`;
   const publicAgentKey = (body.publicAgentKey || `${tenantId}-${agentId}`).toLowerCase();
 
@@ -1487,7 +1533,13 @@ app.post(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requir
     systemPrompt: body.systemPrompt || "You are a professional customer support assistant.",
     modelId: body.modelId || "anthropic.claude-3-sonnet-20240229-v1:0",
     status: body.status || "DRAFT",
+    deploymentStatus: body.deploymentStatus || "NOT_DEPLOYED",
     publicAgentKey,
+    enabledSubAgents: Array.isArray(body.enabledSubAgents) ? body.enabledSubAgents : [],
+    suggestedPrompts: Array.isArray(body.suggestedPrompts)
+      ? body.suggestedPrompts.filter((p: unknown) => typeof p === "string" && p.trim())
+      : [],
+    previewFaq: validatedFaq,
     tools: body.tools || [],
     forms: body.forms || [],
     knowledgeBaseId: body.knowledgeBaseId,
@@ -1500,6 +1552,7 @@ app.post(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requir
   await agentRepository.saveAgent(agentConfig);
   return res.status(201).json({
     success: true,
+    item: agentConfig,
     agent: agentConfig,
   });
 });
@@ -1509,10 +1562,122 @@ app.get(["/api/dev/admin/agents/:id", "/v1/admin/agents/:id", "/api/agents/:id"]
   const agentId = req.params.id;
   const agent = await agentRepository.getAgent(tenantId, agentId);
   if (!agent) {
-    return res.status(404).json({ success: false, message: "Agent not found" });
+    return res.status(404).json({ success: false, error: "Agent not found", message: "Agent not found" });
   }
-  return res.json({ success: true, agent });
+  return res.json({
+    success: true,
+    tenantId,
+    previewMode: getLocalPreviewMode(),
+    item: agent,
+    agent,
+  });
 });
+
+app.patch(["/api/dev/admin/agents/:id", "/v1/admin/agents/:id", "/api/agents/:id"], ...requireCompanyAdmin, async (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const agentId = req.params.id;
+  const existing = await agentRepository.getAgent(tenantId, agentId);
+  if (!existing) {
+    return res.status(404).json({ success: false, error: "Agent not found" });
+  }
+  const body = req.body || {};
+  if (body.previewFaq !== undefined) {
+    const validatedFaq = validatePreviewFaq(body.previewFaq);
+    if (validatedFaq === null) {
+      return res.status(400).json({ success: false, error: "Each previewFaq item must include both question and answer" });
+    }
+    existing.previewFaq = validatedFaq;
+  }
+  if (typeof body.displayName === "string" && body.displayName.trim()) existing.displayName = body.displayName.trim();
+  if (typeof body.brandName === "string") existing.brandName = body.brandName.trim();
+  if (typeof body.welcomeMessage === "string") existing.welcomeMessage = body.welcomeMessage;
+  if (typeof body.systemPrompt === "string") existing.systemPrompt = body.systemPrompt;
+  if (typeof body.modelId === "string" && body.modelId.trim()) existing.modelId = body.modelId.trim();
+  if (Array.isArray(body.suggestedPrompts)) {
+    existing.suggestedPrompts = body.suggestedPrompts.filter((p: unknown) => typeof p === "string" && p.trim());
+  }
+  if (Array.isArray(body.enabledSubAgents)) existing.enabledSubAgents = body.enabledSubAgents;
+  if (Array.isArray(body.tools)) existing.tools = body.tools;
+  if (typeof body.knowledgeBaseId === "string") existing.knowledgeBaseId = body.knowledgeBaseId;
+  if (body.theme && typeof body.theme === "object") existing.theme = body.theme;
+
+  await agentRepository.saveAgent(existing);
+  return res.json({ success: true, item: existing, agent: existing });
+});
+
+app.delete(["/api/dev/admin/agents/:id", "/v1/admin/agents/:id", "/api/agents/:id"], ...requireCompanyAdmin, async (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const agentId = req.params.id;
+  const existing = await agentRepository.getAgent(tenantId, agentId);
+  if (!existing) {
+    return res.status(404).json({ success: false, error: "Agent not found" });
+  }
+  if (existing.status === "PUBLISHED") {
+    return res.status(409).json({ success: false, error: "Unpublish the agent before deleting it" });
+  }
+  await agentRepository.deleteAgent(tenantId, agentId);
+  return res.json({ success: true, deleted: true, agentId });
+});
+
+// Local-only tenant-scoped agent preview (never invokes cloud Bedrock)
+app.post(
+  [
+    "/api/dev/admin/agents/:id/local-preview",
+    "/api/dev/admin/agents/:id/preview",
+    "/v1/admin/agents/:id/local-preview",
+    "/v1/admin/agents/:id/preview",
+  ],
+  ...requireCompanyAdmin,
+  async (req, res) => {
+    if (process.env.NODE_ENV === "production" && process.env.IS_LOCAL !== "true") {
+      return res.status(404).json({ error: "Not found" });
+    }
+    const tenantId = req.authorizedTenantId!;
+    const agentId = req.params.id;
+    const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+    if (!message || message.length > 4000) {
+      return res.status(400).json({ error: "Enter a message between 1 and 4000 characters" });
+    }
+
+    const agent = await agentRepository.getAgent(tenantId, agentId);
+    if (!agent) {
+      return res.status(404).json({ error: "Agent not found" });
+    }
+
+    const limit = agentPreviewLimiter.consume(tenantId);
+    if (!limit.allowed) {
+      res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+      return res.status(429).json({ error: "Your company has reached its preview limit. Try again in a minute." });
+    }
+
+    const modelPath = process.env.OMNI_PREVIEW_GGUF?.trim();
+    const executablePath = process.env.OMNI_LLAMA_CLI?.trim();
+    try {
+      if (modelPath && executablePath) {
+        const reply = await replyWithLocalModel({
+          executablePath,
+          modelPath,
+          systemPrompt: agent.systemPrompt || "",
+          message,
+        });
+        return res.json({ reply, mode: "local-model" });
+      }
+      const reply = offlineReply({
+        displayName: agent.displayName || agent.agentId,
+        welcomeMessage: agent.welcomeMessage,
+        suggestedPrompts: agent.suggestedPrompts,
+        faq: agent.previewFaq,
+        message,
+      });
+      return res.json({ reply, mode: "guided" });
+    } catch (error) {
+      if (error instanceof LocalModelError) {
+        return res.status(error.status).json({ error: error.message });
+      }
+      return res.status(503).json({ error: "The local preview could not answer. No cloud model was called." });
+    }
+  }
+);
 
 // Publish agent and generate public chat URL
 app.post(["/api/dev/admin/agents/:id/publish", "/v1/admin/agents/:id/publish", "/api/agents/:id/publish"], ...requireCompanyAdmin, async (req, res) => {
@@ -1533,21 +1698,39 @@ app.post(["/api/dev/admin/agents/:id/publish", "/v1/admin/agents/:id/publish", "
   }
 });
 
-// Knowledge Bases admin endpoints
+app.post(["/api/dev/admin/agents/:id/unpublish", "/v1/admin/agents/:id/unpublish", "/api/agents/:id/unpublish"], ...requireCompanyAdmin, async (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const agentId = req.params.id;
+  const updated = await agentRepository.unpublishAgent(tenantId, agentId);
+  if (!updated) {
+    return res.status(404).json({ success: false, error: "Agent not found" });
+  }
+  return res.json({ success: true, published: false, item: updated });
+});
+
+// Knowledge Bases & Knowledge Files admin endpoints
 const inMemoryKbs: Map<string, any[]> = new Map();
+const inMemoryKbFiles: Map<string, Array<{ documentName: string; kbId?: string; size: number; contentType: string; content: string; updatedAt: string }>> = new Map();
+
+function getTenantKbs(tenantId: string) {
+  if (!inMemoryKbs.has(tenantId)) {
+    inMemoryKbs.set(tenantId, [
+      {
+        kbId: "kb-support",
+        name: "Technical Support Guides",
+        description: "Fiber router and troubleshooting guides",
+        category: "Technical Support",
+        filesCount: 1,
+        status: "READY",
+      },
+    ]);
+  }
+  return inMemoryKbs.get(tenantId)!;
+}
+
 app.get(["/api/dev/admin/knowledge-bases", "/v1/admin/knowledge-bases", "/api/knowledge-bases"], ...requireCompanyAdmin, (req, res) => {
   const tenantId = req.authorizedTenantId!;
-  const items = inMemoryKbs.get(tenantId) || [
-    {
-      kbId: "kb-support",
-      name: "Technical Support Guides",
-      description: "Fiber router and troubleshooting guides",
-      category: "Technical Support",
-      filesCount: 1,
-      status: "READY",
-    },
-  ];
-  return res.json({ success: true, items });
+  return res.json({ success: true, items: getTenantKbs(tenantId) });
 });
 
 app.post(["/api/dev/admin/knowledge-bases", "/v1/admin/knowledge-bases", "/api/knowledge-bases"], ...requireCompanyAdmin, (req, res) => {
@@ -1561,10 +1744,145 @@ app.post(["/api/dev/admin/knowledge-bases", "/v1/admin/knowledge-bases", "/api/k
     filesCount: body.filesCount || 0,
     status: "READY",
   };
-  const list = inMemoryKbs.get(tenantId) || [];
+  const list = getTenantKbs(tenantId);
   list.push(kbItem);
-  inMemoryKbs.set(tenantId, list);
   return res.status(201).json({ success: true, item: kbItem });
+});
+
+app.delete(["/api/dev/admin/knowledge-bases/:kbId", "/v1/admin/knowledge-bases/:kbId", "/api/knowledge-bases/:kbId"], ...requireCompanyAdmin, (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const kbId = req.params.kbId;
+  const list = getTenantKbs(tenantId);
+  const idx = list.findIndex((k) => k.kbId === kbId);
+  if (idx === -1) {
+    return res.status(404).json({ success: false, error: "Knowledge base not found" });
+  }
+  list.splice(idx, 1);
+  return res.json({ success: true, deleted: true, kbId });
+});
+
+app.get("/api/dev/admin/knowledge-files", ...requireCompanyAdmin, (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const files = inMemoryKbFiles.get(tenantId) || [
+    {
+      documentName: "router-troubleshooting-guide.txt",
+      kbId: "kb-support",
+      size: 512,
+      contentType: "text/plain",
+      content: "Verify power LED is solid green. If optical LOS indicator is red, restart the terminal.",
+      updatedAt: new Date().toISOString(),
+    },
+  ];
+  return res.json({ success: true, items: files });
+});
+
+app.get("/api/dev/admin/knowledge-files/:documentName", ...requireCompanyAdmin, (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const files = inMemoryKbFiles.get(tenantId) || [];
+  const doc = files.find((f) => f.documentName === req.params.documentName);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: "Document not found" });
+  }
+  return res.json({ success: true, item: doc });
+});
+
+app.patch("/api/dev/admin/knowledge-files/:documentName", ...requireCompanyAdmin, (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const files = inMemoryKbFiles.get(tenantId) || [];
+  const doc = files.find((f) => f.documentName === req.params.documentName);
+  if (!doc) {
+    return res.status(404).json({ success: false, error: "Document not found" });
+  }
+  if (typeof req.body?.content === "string") {
+    doc.content = req.body.content;
+    doc.size = Buffer.byteLength(req.body.content, "utf8");
+  }
+  doc.updatedAt = new Date().toISOString();
+  return res.json({ success: true, item: doc });
+});
+
+app.delete("/api/dev/admin/knowledge-files/:documentName", ...requireCompanyAdmin, (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const files = inMemoryKbFiles.get(tenantId) || [];
+  const idx = files.findIndex((f) => f.documentName === req.params.documentName);
+  if (idx === -1) {
+    return res.status(404).json({ success: false, error: "Document not found" });
+  }
+  files.splice(idx, 1);
+  return res.json({ success: true, deleted: true, documentName: req.params.documentName });
+});
+
+// Company Admin Overview, Chats, and Live Agent Queue/Conversations
+app.get("/api/dev/admin/overview", ...requireCompanyAdmin, async (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const agents = await agentRepository.listAgents(tenantId);
+  const sessions = agentRepository.listSessionsByTenant(tenantId);
+  return res.json({
+    success: true,
+    tenantId,
+    totalAgents: agents.length,
+    publishedAgents: agents.filter((a) => a.status === "PUBLISHED").length,
+    activeSessions: sessions.filter((s) => s.status !== "CLOSED").length,
+    handoffRequests: sessions.filter((s) => s.status === "HANDOFF_REQUESTED").length,
+  });
+});
+
+app.get("/api/dev/admin/chats", ...requireCompanyAdmin, (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const sessions = agentRepository.listSessionsByTenant(tenantId);
+  return res.json({ success: true, tenantId, items: sessions });
+});
+
+app.get("/api/dev/live/queue", ...requireAgentOrCompany, (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const sessions = agentRepository
+    .listSessionsByTenant(tenantId)
+    .filter((s) => s.status === "HANDOFF_REQUESTED" || s.status === "HUMAN_ACTIVE");
+  return res.json({ success: true, tenantId, items: sessions });
+});
+
+app.get("/api/dev/live/conversations/:sessionId/messages", ...requireAgentOrCompany, async (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const session = await agentRepository.getSession(req.params.sessionId);
+  if (!session || session.tenantId !== tenantId) {
+    return res.status(404).json({ success: false, error: "Conversation not found" });
+  }
+  const messages = await agentRepository.listMessages(session.sessionId);
+  return res.json({ success: true, session, items: messages });
+});
+
+app.post("/api/dev/live/conversations/:sessionId/messages", ...requireAgentOrCompany, async (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const session = await agentRepository.getSession(req.params.sessionId);
+  if (!session || session.tenantId !== tenantId) {
+    return res.status(404).json({ success: false, error: "Conversation not found" });
+  }
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  if (!text) {
+    return res.status(400).json({ success: false, error: "Message text is required" });
+  }
+  await agentRepository.saveMessage(session, {
+    messageId: `msg-human-${Date.now().toString(36)}`,
+    sessionId: session.sessionId,
+    tenantId,
+    agentId: session.agentId,
+    role: "assistant",
+    text,
+    route: "human",
+    status: "delivered_to_human",
+    createdAt: new Date().toISOString(),
+  });
+  return res.status(201).json({ success: true, delivered: true });
+});
+
+app.post("/api/dev/live/conversations/:sessionId/close", ...requireAgentOrCompany, async (req, res) => {
+  const tenantId = req.authorizedTenantId!;
+  const session = await agentRepository.getSession(req.params.sessionId);
+  if (!session || session.tenantId !== tenantId) {
+    return res.status(404).json({ success: false, error: "Conversation not found" });
+  }
+  await agentRepository.updateSessionStatus(session.sessionId, "CLOSED");
+  return res.json({ success: true, sessionId: session.sessionId, status: "CLOSED" });
 });
 
 // Tools admin endpoints

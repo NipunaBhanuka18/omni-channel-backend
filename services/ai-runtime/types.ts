@@ -49,6 +49,9 @@ export interface AgentConfig {
   publicAgentKey: string;
   handoffMessage?: string;
   enabledSubAgents?: string[];
+  suggestedPrompts?: string[];
+  previewFaq?: Array<{ question: string; answer: string }>;
+  deploymentStatus?: string;
   theme?: {
     primaryColor?: string;
     logoUrl?: string;
