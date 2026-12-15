@@ -2,6 +2,7 @@ import { DynamoDBClient, CreateTableCommand, CreateTableCommandInput } from "@aw
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { TenantConfig } from "../services/tenant-router/router";
 import { normalizeCompanyName } from "../shared/utils/tenant-name";
+import { getDynamoDBClientConfig, isLocalDynamoEnvironment } from "../shared/utils/dynamodb-config";
 
 /**
  * Creates and seeds the multi-tenant partitioning tables:
@@ -15,26 +16,8 @@ import { normalizeCompanyName } from "../shared/utils/tenant-name";
  * LocalStack) before exercising routing or hosted chat resolution.
  */
 
-const localstackEndpoint =
-  process.env.DYNAMODB_ENDPOINT ||
-  (process.env.LOCALSTACK_HOSTNAME
-    ? `http://${process.env.LOCALSTACK_HOSTNAME}:4566`
-    : "http://127.0.0.1:4566");
-
-const isLocal =
-  process.env.IS_LOCAL !== "false" &&
-  !["production", "prod"].includes((process.env.NODE_ENV || "").trim().toLowerCase());
-
-const client = new DynamoDBClient({
-  region: process.env.AWS_REGION || "us-east-1",
-  ...(isLocal && {
-    endpoint: localstackEndpoint,
-    credentials: {
-      accessKeyId: "mock_access_key",
-      secretAccessKey: "mock_secret_key",
-    },
-  }),
-});
+const isLocal = isLocalDynamoEnvironment();
+const client = new DynamoDBClient(getDynamoDBClientConfig());
 
 const docClient = DynamoDBDocumentClient.from(client);
 

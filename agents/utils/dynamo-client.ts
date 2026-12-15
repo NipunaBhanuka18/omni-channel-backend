@@ -9,27 +9,9 @@ import {
   QueryCommandInput,
 } from "@aws-sdk/lib-dynamodb";
 import { TenantContext } from "../../shared/types/tenant-context";
+import { getDynamoDBClientConfig } from "../../shared/utils/dynamodb-config";
 
-// Environment-aware LocalStack vs AWS Cloud configuration
-const nodeEnv = (process.env.NODE_ENV || "").trim().toLowerCase();
-const isLocal =
-  process.env.IS_LOCAL !== "false" && nodeEnv !== "production" && nodeEnv !== "prod";
-const localstackEndpoint =
-  process.env.DYNAMODB_ENDPOINT ||
-  (process.env.LOCALSTACK_HOSTNAME
-    ? `http://${process.env.LOCALSTACK_HOSTNAME}:4566`
-    : "http://127.0.0.1:4566");
-
-const client = new DynamoDBClient({
-  region: process.env.AWS_REGION || "us-east-1",
-  ...(isLocal && {
-    endpoint: localstackEndpoint,
-    credentials: {
-      accessKeyId: "mock_access_key",
-      secretAccessKey: "mock_secret_key",
-    },
-  }),
-});
+const client = new DynamoDBClient(getDynamoDBClientConfig());
 
 // Base DocumentClient export for low-level access if strictly required
 export const docClient = DynamoDBDocumentClient.from(client);

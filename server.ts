@@ -40,6 +40,8 @@ import { TenantContext } from "./shared/types/tenant-context";
 import { docClient } from "./agents/utils/dynamo-client";
 import { ScanCommand, QueryCommand, GetCommand, UpdateCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from "crypto";
+import { offlineReply } from "./services/agent-preview/offline-preview";
+import { LocalModelError, replyWithLocalModel } from "./services/agent-preview/llama-runtime";
 
 const PORT = process.env.PORT || 3001;
 const DB_PATH = path.join(__dirname, "db.json");
@@ -105,6 +107,15 @@ function isLoopbackOriginAllowed(req: express.Request): boolean {
   return loopback && (!origin || allowedOrigins.includes(origin));
 }
 
+// The company UI is served on Vite's development port. Keep this allowance
+// specific to the authenticated agent endpoints, not other local admin routes.
+function isAgentUiOriginAllowed(req: express.Request): boolean {
+  const remote = req.socket?.remoteAddress || "";
+  const loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remote);
+  const origin = req.headers.origin;
+  return loopback && (!origin || /^http:\/\/(localhost|127\.0\.0\.1):(5173|3001|8080)$/.test(origin));
+}
+
 function handoffErrorStatus(code?: string): number {
   switch (code) {
     case "FORBIDDEN":
@@ -133,7 +144,17 @@ export interface CreateAppOptions {
   publicChatResolverLimiter?: BoundedRateLimiter;
 }
 
+export interface AgentPreviewRuntime {
+  respond(input: {
+    tenantId: string; agentId: string; modelId: string; systemPrompt: string; message: string;
+  }): Promise<string>;
+}
+
 export function createApp(options: CreateAppOptions = {}): express.Express {
+  // The preview never uses a cloud provider, including when an AWS key is present.
+  const modelPath = process.env.OMNI_PREVIEW_GGUF?.trim();
+  const executablePath = process.env.OMNI_LLAMA_CLI?.trim();
+  const previewMode = modelPath && executablePath ? "local-model" : "guided";
   const app = express();
   app.disable("x-powered-by");
   app.use(cors(resolveCorsOptions()));
@@ -808,11 +829,9 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     }
   });
 
-  const localMemoryAgents = new Map<string, Array<Record<string, any>>>();
-
   // Tenant-scoped agent list.
   app.get("/api/dev/admin/agents", ...requireCompanyAdmin, async (req, res) => {
-    if (!isLocalDevAllowed() || !isLoopbackOriginAllowed(req)) {
+    if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req)) {
       return res.status(404).json({ error: "Not found" });
     }
     const tenantId = req.authorizedTenantId!;
@@ -831,20 +850,14 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         lastKey = result.LastEvaluatedKey;
       } while (lastKey);
     } catch (error) {
-      console.warn("[LocalAdminAgents] LocalStack offline, reading from local memory agent store");
-    }
-
-    const localList = localMemoryAgents.get(tenantId) || [];
-    for (const item of localList) {
-      if (!records.some((r) => r.agentId === item.agentId)) {
-        records.push(item);
-      }
+      console.error("[LocalAdminAgents] Could not read agent records:", error);
+      return res.status(503).json({ error: "Agent records unavailable; check local DynamoDB" });
     }
 
     records.sort((a, b) => String(a.agentId || "").localeCompare(String(b.agentId || "")));
     return res.json({
       tenantId,
-      source: "local",
+      source: "localstack",
       demoOnly: true,
       total: records.length,
       items: records.map((a) => ({
@@ -852,13 +865,14 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         displayName: String(a.displayName || a.name || a.agentName || a.agentId || "Unnamed agent"),
         brandName: String(a.brandName || ""),
         modelId: typeof a.modelId === "string" ? a.modelId : (typeof a.defaultModel === "string" ? a.defaultModel : null),
-        status: typeof a.status === "string" ? a.status.toUpperCase() : "DRAFT",
+        status: typeof a.status === "string" ? a.status.toUpperCase() : "UNKNOWN",
+        deploymentStatus: typeof a.deploymentStatus === "string" ? a.deploymentStatus : "UNKNOWN",
         publicAgentKey: typeof a.publicAgentKey === "string" && a.publicAgentKey.trim() ? a.publicAgentKey : null,
         toolIds: a.toolIds || [],
         enabledSubAgents: a.enabledSubAgents || [],
         welcomeMessage: a.welcomeMessage || "",
         systemPrompt: a.systemPrompt || "",
-        createdAt: a.createdAt || new Date().toISOString(),
+        createdAt: a.createdAt || null,
       })),
     });
   });
@@ -867,7 +881,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   app.post("/api/dev/admin/agents", ...requireCompanyAdmin, async (req, res) => {
     const origin = req.headers.origin;
     const validOrigin = !origin || /^(http:\/\/(localhost|127\.0\.0\.1):(5173|3001|8080))$/.test(origin);
-    if (!isLocalDevAllowed() || !isLoopbackOriginAllowed(req) || !validOrigin || !req.is("application/json")) {
+    if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req) || !validOrigin || !req.is("application/json")) {
       return res.status(404).json({ error: "Local agent record creation is disabled or request not allowed" });
     }
 
@@ -894,6 +908,14 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     const toolIds = stringArray("toolIds", 25);
     const enabledSubAgents = stringArray("enabledSubAgents", 10);
     const suggestedPrompts = stringArray("suggestedPrompts", 15);
+    const previewFaq = body.previewFaq === undefined ? [] : body.previewFaq;
+    if (!Array.isArray(previewFaq) || previewFaq.length > 12 || !previewFaq.every(entry => {
+      const pair = asPlainBody(entry);
+      return pair && typeof pair.question === "string" && pair.question.trim() && pair.question.length <= 160 &&
+        typeof pair.answer === "string" && pair.answer.trim() && pair.answer.length <= 1000;
+    })) {
+      return res.status(400).json({ error: "Provide up to 12 FAQ pairs with a question (160 characters) and an answer (1000 characters)." });
+    }
     const supportedSpecialists = new Set(["general", "sales", "billing", "technical", "lead"]);
     if (!toolIds || !enabledSubAgents || !suggestedPrompts ||
       !enabledSubAgents.every(x => supportedSpecialists.has(x))) {
@@ -908,13 +930,9 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       status: "draft", createdAt, updatedAt: createdAt,
       welcomeMessage, systemPrompt, knowledgeBaseRef,
       suggestedPrompts, toolIds, enabledSubAgents,
+      previewFaq: previewFaq.map(({ question, answer }) => ({ question: question.trim(), answer: answer.trim() })),
       deploymentStatus: "NOT_DEPLOYED",
     };
-    // Store in local memory cache
-    const currentList = localMemoryAgents.get(tenantId) || [];
-    currentList.push(item);
-    localMemoryAgents.set(tenantId, currentList);
-
     try {
       const { PutCommand } = await import("@aws-sdk/lib-dynamodb");
       await docClient.send(new PutCommand({
@@ -924,18 +942,14 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       }));
       return res.status(201).json({ source: "localstack", tenantId, demoOnly: true, item });
     } catch (error: any) {
-      if (isLocalDevAllowed()) {
-        console.warn("[LocalAdminAgents] LocalStack offline, saved in local memory:", error?.message);
-        return res.status(201).json({ source: "local-memory", tenantId, demoOnly: true, item });
-      }
       console.error("[LocalAdminAgents] Could not create DRAFT agent record:", error);
-      return res.status(503).json({ error: "Could not save agent record to LocalStack DynamoDB" });
+      return res.status(503).json({ error: "Could not save agent record to local DynamoDB" });
     }
   });
 
   // Retrieve an agent's stored configuration for the authenticated tenant.
   app.get("/api/dev/admin/agents/:agentId", ...requireCompanyAdmin, async (req, res) => {
-    if (!isLocalDevAllowed() || !isLoopbackOriginAllowed(req)) {
+    if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req)) {
       return res.status(404).json({ error: "Not found" });
     }
     const tenantId = req.authorizedTenantId!;
@@ -950,7 +964,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       if (!result.Item) return res.status(404).json({ error: "Agent not found" });
       const agent = result.Item;
       return res.json({
-        source: "localstack", tenantId, demoOnly: true,
+        source: "local-dynamodb", tenantId, demoOnly: true, previewMode,
         item: {
           agentId: agent.agentId,
           displayName: agent.displayName || agent.name || agent.agentId,
@@ -962,6 +976,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           systemPrompt: agent.systemPrompt || "",
           knowledgeBaseRef: agent.knowledgeBaseRef || "",
           suggestedPrompts: agent.suggestedPrompts || [],
+          previewFaq: agent.previewFaq || [],
           toolIds: agent.toolIds || [],
           enabledSubAgents: agent.enabledSubAgents || [],
           deploymentStatus: agent.deploymentStatus || "NOT_DEPLOYED",
@@ -970,7 +985,56 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       });
     } catch (error) {
       console.error("[LocalAdminAgentDetail] Failed:", error);
-      return res.status(503).json({ error: "Agent details unavailable; check LocalStack" });
+      return res.status(503).json({ error: "Agent details unavailable; check local DynamoDB" });
+    }
+  });
+
+  // Preview is authenticated and tenant-scoped; a saved configuration is not a deployed model.
+  const previewLimiter = new BoundedRateLimiter({ maxRequests: 20, windowMs: 60_000 });
+  app.post(["/api/dev/admin/agents/:agentId/local-preview", "/api/dev/admin/agents/:agentId/preview"], ...requireCompanyAdmin, async (req, res) => {
+    if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req) || !req.is("application/json")) {
+      return res.status(404).json({ error: "Not found" });
+    }
+    const agentId = req.params.agentId;
+    if (!/^(?:main-agent|agent-[a-zA-Z0-9-]{1,80})$/.test(agentId)) {
+      return res.status(400).json({ error: "Invalid agent ID" });
+    }
+    const body = asPlainBody(req.body);
+    const message = typeof body?.message === "string" ? body.message.trim() : "";
+    if (!message || message.length > 4000) {
+      return res.status(400).json({ error: "Enter a message between 1 and 4000 characters" });
+    }
+    let agent: Record<string, any> | undefined;
+    try {
+      const result = await docClient.send(new GetCommand({
+        TableName: "omni-channel-agents",
+        Key: { tenantId: req.authorizedTenantId!, agentId },
+      }));
+      agent = result.Item;
+    } catch (error) {
+      console.error("[AgentPreview] Could not load agent:", error);
+      return res.status(503).json({ error: "Agent details unavailable; check local DynamoDB" });
+    }
+    if (!agent) return res.status(404).json({ error: "Agent not found" });
+    try {
+      const limit = previewLimiter.consume(req.authorizedTenantId!);
+      if (!limit.allowed) {
+        res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+        return res.status(429).json({ error: "Your company has reached its preview limit. Try again in a minute." });
+      }
+      if (modelPath && executablePath) {
+        const reply = await replyWithLocalModel({ modelPath, executablePath, systemPrompt: agent.systemPrompt || "", message });
+        return res.json({ reply, mode: "local-model" });
+      }
+      const reply = offlineReply({
+        displayName: agent.displayName || agent.name || agent.agentId,
+        welcomeMessage: agent.welcomeMessage, suggestedPrompts: agent.suggestedPrompts, faq: agent.previewFaq, message,
+      });
+      return res.json({ reply, mode: "guided" });
+    } catch (error) {
+      if (error instanceof LocalModelError) return res.status(503).json({ error: error.message });
+      console.error("[AgentPreview] Unexpected model runtime error");
+      return res.status(503).json({ error: "The local preview could not answer. No cloud model was called." });
     }
   });
 
@@ -1085,7 +1149,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         return res.status(409).json({ error: "Agent changed or is no longer a draft; refresh and retry" });
       }
       console.error("[LocalAdminAgentEdit] Failed:", error);
-      return res.status(503).json({ error: "Could not update agent in LocalStack" });
+      return res.status(503).json({ error: "Could not update agent in local DynamoDB" });
     }
   });
 
@@ -1138,7 +1202,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         return res.status(409).json({ error: "Agent changed or is no longer a non-deployed draft" });
       }
       console.error("[LocalAdminDraftDelete] Failed:", error);
-      return res.status(503).json({ error: "Could not delete draft agent from LocalStack" });
+      return res.status(503).json({ error: "Could not delete draft agent from local DynamoDB" });
     }
   });
 
@@ -1412,7 +1476,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       }
     }
 
-    const totalBytes = documents.reduce((sum, d) => sum + d.size, 0);
+    const totalBytes = documents.reduce((sum: number, d: any) => sum + (d.size || 0), 0);
     const newKb: LocalKnowledgeBase = {
       kbId,
       tenantId,

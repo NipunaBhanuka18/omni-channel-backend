@@ -1,13 +1,7 @@
 import { DynamoDBClient, CreateTableCommand } from "@aws-sdk/client-dynamodb";
+import { getDynamoDBClientConfig } from "../shared/utils/dynamodb-config";
 
-const client = new DynamoDBClient({
-  region: "us-east-1",
-  endpoint: "http://localhost:4566",
-  credentials: {
-    accessKeyId: "mock_access_key",
-    secretAccessKey: "mock_secret_key",
-  },
-});
+const client = new DynamoDBClient(getDynamoDBClientConfig());
 
 const command = new CreateTableCommand({
   TableName: "omni-channel-conversations",

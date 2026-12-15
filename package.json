@@ -10,6 +10,7 @@
     "build": "tsc",
     "test": "tsx ./scripts/test-all.ts && tsx ./scripts/test-tenant-resolver.ts && tsx ./scripts/test-tenant-onboarding.ts && tsx ./scripts/test-onboarding.ts && tsx ./scripts/test-router.ts && tsx ./scripts/test-ui-api-server.ts && tsx ./scripts/test-member4-ai-engine.ts && tsx ./scripts/test-unified-onboarding.ts",
     "test:agents": "tsx ./scripts/test-all.ts",
+    "test:preview:local": "tsx ./scripts/test-offline-preview.ts && tsx ./scripts/test-agent-preview.ts && tsx ./scripts/test-llama-preview.ts",
     "test:tenant-resolver": "tsx ./scripts/test-tenant-resolver.ts",
     "test:tenant-onboarding": "tsx ./scripts/test-tenant-onboarding.ts",
     "test:onboarding": "tsx ./scripts/test-onboarding.ts",
