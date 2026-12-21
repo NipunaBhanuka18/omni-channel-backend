@@ -3,6 +3,7 @@ import cors from "cors";
 import path from "path";
 import { handleTenantRequest } from "./services/tenant-router/handler";
 import { handleHandoffApi } from "./services/handoff/handler";
+import { createLiveConsoleRouter } from "./services/handoff/live-console-router";
 import { adjustActiveChats } from "./services/handoff/presence-manager";
 
 import { provisionPendingCompanyApproval } from "./services/onboarding/approval-workflow";
@@ -41,6 +42,9 @@ import { docClient } from "./agents/utils/dynamo-client";
 import { ScanCommand, QueryCommand, GetCommand, UpdateCommand, DeleteCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from "crypto";
 import { offlineReply } from "./services/agent-preview/offline-preview";
+import { ToolLibrary, ToolError, connectedTools, toolSummaries, validateSelection } from "./services/agent-preview/tool-library";
+import { asyncRoute, createAgentToolRouter, toolErrorHandler } from "./services/agent-preview/tool-router";
+import { answerFromTools } from "./services/agent-preview/tool-answer";
 import { LocalModelError, replyWithLocalModel } from "./services/agent-preview/llama-runtime";
 
 const PORT = process.env.PORT || 3001;
@@ -245,13 +249,29 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     errorMessage: "Too many configuration lookups. Please wait and try again.",
   });
 
-  const requireAuth = createRequireAuth({
+  const authOptions = {
     getTokenService: resolveTokenService,
     getCognitoVerifier: resolveCognitoVerifier,
     isLocalTokensAllowed,
-  });
+  };
+  const requireAuth = createRequireAuth(authOptions);
   const requireSuperAdmin = [requireAuth, requireRole("superadmin")] as const;
   const requireCompanyAdmin = [requireAuth, requireRole("company"), requireTenantScope()] as const;
+  const requireToolAdmin = [
+    createRequireAuth({ ...authOptions, allowDemoTokens: false }),
+    requireRole("company"),
+    requireTenantScope(),
+  ] as const;
+  const library = new ToolLibrary((options.dbPath || DB_PATH) + ".agent-tools");
+  if (isLocalDevAllowed()) {
+    app.use("/api", createAgentToolRouter(library, [
+      ...requireToolAdmin,
+      (req, res, next) => {
+        if (!isAgentUiOriginAllowed(req)) return res.status(404).json({ error: "Not found" });
+        next();
+      },
+    ]));
+  }
   const requireAgentOrCompany = [
     requireAuth,
     requireRole("live_agent", "company"),
@@ -265,6 +285,37 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
   function writeDB(data: { users: Array<Record<string, any>>; registrations: Array<Record<string, any>> }) {
     if (dbStore) dbStore.writeDB(data);
+  }
+
+  const consolePath = process.env.LIVE_CONSOLE_STORE_PATH?.trim() ||
+    (isLocalDevAllowed() ? (options.dbPath || DB_PATH) + ".live-console.json" : undefined);
+  if (consolePath) {
+    app.use("/api", createLiveConsoleRouter({
+      storePath: consolePath,
+      authenticate: createRequireAuth({ ...authOptions, allowDemoTokens: false }),
+      limitHandoffRequests,
+      async tenantExists(tenantId) {
+        if (isLocalDevAllowed()) {
+          const { users, registrations } = readDB();
+          if (users.some(user => user.tenantId === tenantId && ["company", "live_agent"].includes(user.role)) ||
+              registrations.some(reg => reg.status === "Approved" &&
+                (reg.tenantId || deriveTenantId(reg.companySlug, reg.companyName)) === tenantId) ||
+              inMemoryTenants.get(tenantId)?.status === "active") return true;
+          if (options.dbPath) return false;
+        }
+        // Hosted chat resolves aliases to a canonical ID before creating the handoff.
+        try {
+          const { Item } = await docClient.send(new GetCommand({
+            TableName: process.env.TENANTS_TABLE || "omni-channel-tenants",
+            Key: { tenantId },
+          }));
+          return String(Item?.status).toLowerCase() === "active";
+        } catch (error: any) {
+          if (isLocalDevAllowed() && error?.name === "ResourceNotFoundException") return false;
+          throw error;
+        }
+      },
+    }));
   }
 
   // ==========================================
@@ -830,7 +881,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   });
 
   // Tenant-scoped agent list.
-  app.get("/api/dev/admin/agents", ...requireCompanyAdmin, async (req, res) => {
+  app.get("/api/dev/admin/agents", ...requireToolAdmin, asyncRoute(async (req, res) => {
     if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req)) {
       return res.status(404).json({ error: "Not found" });
     }
@@ -855,6 +906,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     }
 
     records.sort((a, b) => String(a.agentId || "").localeCompare(String(b.agentId || "")));
+    const companyTools = library.list(tenantId);
     return res.json({
       tenantId,
       source: "localstack",
@@ -869,16 +921,17 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         deploymentStatus: typeof a.deploymentStatus === "string" ? a.deploymentStatus : "UNKNOWN",
         publicAgentKey: typeof a.publicAgentKey === "string" && a.publicAgentKey.trim() ? a.publicAgentKey : null,
         toolIds: a.toolIds || [],
+        connectedTools: toolSummaries(connectedTools(companyTools, a.toolIds)),
         enabledSubAgents: a.enabledSubAgents || [],
         welcomeMessage: a.welcomeMessage || "",
         systemPrompt: a.systemPrompt || "",
         createdAt: a.createdAt || null,
       })),
     });
-  });
+  }));
 
   // Create tenant-scoped DRAFT agent record (requires explicit opt-in flag + company admin token).
-  app.post("/api/dev/admin/agents", ...requireCompanyAdmin, async (req, res) => {
+  app.post("/api/dev/admin/agents", ...requireToolAdmin, asyncRoute(async (req, res) => {
     const origin = req.headers.origin;
     const validOrigin = !origin || /^(http:\/\/(localhost|127\.0\.0\.1):(5173|3001|8080))$/.test(origin);
     if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req) || !validOrigin || !req.is("application/json")) {
@@ -922,6 +975,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       return res.status(400).json({ error: "Invalid agent list configuration" });
     }
 
+    validateSelection(library.list(tenantId), toolIds);
     const agentId = `agent-${randomUUID()}`;
     const createdAt = new Date().toISOString();
     const item = {
@@ -945,10 +999,10 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       console.error("[LocalAdminAgents] Could not create DRAFT agent record:", error);
       return res.status(503).json({ error: "Could not save agent record to local DynamoDB" });
     }
-  });
+  }));
 
   // Retrieve an agent's stored configuration for the authenticated tenant.
-  app.get("/api/dev/admin/agents/:agentId", ...requireCompanyAdmin, async (req, res) => {
+  app.get("/api/dev/admin/agents/:agentId", ...requireToolAdmin, async (req, res) => {
     if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req)) {
       return res.status(404).json({ error: "Not found" });
     }
@@ -978,6 +1032,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           suggestedPrompts: agent.suggestedPrompts || [],
           previewFaq: agent.previewFaq || [],
           toolIds: agent.toolIds || [],
+          connectedTools: toolSummaries(connectedTools(library.list(tenantId), agent.toolIds)),
           enabledSubAgents: agent.enabledSubAgents || [],
           deploymentStatus: agent.deploymentStatus || "NOT_DEPLOYED",
           updatedAt: agent.updatedAt || null,
@@ -991,7 +1046,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
   // Preview is authenticated and tenant-scoped; a saved configuration is not a deployed model.
   const previewLimiter = new BoundedRateLimiter({ maxRequests: 20, windowMs: 60_000 });
-  app.post(["/api/dev/admin/agents/:agentId/local-preview", "/api/dev/admin/agents/:agentId/preview"], ...requireCompanyAdmin, async (req, res) => {
+  app.post(["/api/dev/admin/agents/:agentId/local-preview", "/api/dev/admin/agents/:agentId/preview"], ...requireToolAdmin, async (req, res) => {
     if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req) || !req.is("application/json")) {
       return res.status(404).json({ error: "Not found" });
     }
@@ -1022,6 +1077,9 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         res.setHeader("Retry-After", String(limit.retryAfterSeconds));
         return res.status(429).json({ error: "Your company has reached its preview limit. Try again in a minute." });
       }
+      const tools = connectedTools(library.list(req.authorizedTenantId!), agent.toolIds);
+      const answer = answerFromTools(tools, message, body?.toolId);
+      if (answer) return res.json({ ...answer, mode: previewMode });
       if (modelPath && executablePath) {
         const reply = await replyWithLocalModel({ modelPath, executablePath, systemPrompt: agent.systemPrompt || "", message });
         return res.json({ reply, mode: "local-model" });
@@ -1032,6 +1090,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       });
       return res.json({ reply, mode: "guided" });
     } catch (error) {
+      if (error instanceof ToolError) return res.status(error.status).json({ error: error.message });
       if (error instanceof LocalModelError) return res.status(503).json({ error: error.message });
       console.error("[AgentPreview] Unexpected model runtime error");
       return res.status(503).json({ error: "The local preview could not answer. No cloud model was called." });
@@ -1920,13 +1979,15 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   // ==========================================
 
   // GET /api/resolve-chat-url?company={slug}&agent={agent} (Public customer chat widget bootstrap)
-  app.get(["/api/resolve-chat-url", "/resolve-chat-url"], limitChatResolver, async (req, res) => {
+  app.get(["/api/resolve-chat-url", "/resolve-chat-url"], limitChatResolver, asyncRoute(async (req, res) => {
     const result = await resolveHostedChatConfig(req.query.company, req.query.agent);
     if (!result.ok) {
       return res.status(result.status).json({ error: result.error });
     }
-    return res.status(200).json(result.config);
-  });
+    if (!isLocalDevAllowed() || !result.toolIds?.length) return res.status(200).json(result.config);
+    const tools = connectedTools(library.list(result.config.tenantId), result.toolIds);
+    return res.status(200).json({ ...result.config, connectedTools: toolSummaries(tools) });
+  }));
 
   // ==========================================
   // 7. AGENT CHAT DISPATCH PIPELINE
@@ -2015,6 +2076,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     }
   });
 
+  app.use(toolErrorHandler);
   app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (!err) return next();
     if (err.type === "entity.too.large" || err.status === 413) {

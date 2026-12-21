@@ -22,4 +22,7 @@ build/
 /db.json
 /db.json.backup-before-ui-test
 /db.json.backup-*
+*.live-console.json
+*.live-console.json.tmp-*
+*.agent-tools/
 

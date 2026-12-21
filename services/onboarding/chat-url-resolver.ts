@@ -23,7 +23,7 @@ export interface HostedChatConfig {
 }
 
 export type ResolveHostedChatResult =
-  | { ok: true; status: 200; config: HostedChatConfig }
+  | { ok: true; status: 200; config: HostedChatConfig; toolIds?: string[] }
   | { ok: false; status: 404 | 503; error: string };
 
 export interface ChatUrlResolverDeps {
@@ -183,6 +183,7 @@ export async function resolveHostedChatConfig(
     return {
       ok: true,
       status: 200,
+      toolIds: matchedAgent.toolIds,
       config: {
         success: true,
         tenantId,
