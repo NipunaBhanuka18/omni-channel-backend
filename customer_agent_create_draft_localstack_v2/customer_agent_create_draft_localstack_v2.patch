@@ -1,0 +1,139 @@
+--- a/server.ts
++++ b/server.ts
+@@ -650,5 +650,77 @@
+   }
+ });
+ 
++// Explicitly opt-in to creating DRAFT agent records for the fixed SLT local demo.
++// SECURITY: This is intentionally NOT a production admin API. Localhost alone is
++// not authentication; remove/replace this route with Cognito authorization before deploy.
++app.post("/api/dev/admin/agents", async (req, res) => {
++  const remote = req.socket.remoteAddress || "";
++  const loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remote);
++  const origin = req.headers.origin;
++  const validOrigin = origin === "http://localhost:8080" || origin === "http://127.0.0.1:8080";
++  if (process.env.NODE_ENV === "production" || process.env.IS_LOCAL === "false" ||
++      process.env.ENABLE_LOCAL_AGENT_CREATION !== "true" || !loopback || !validOrigin ||
++      req.headers["x-local-admin-demo"] !== "create-agent" ||
++      !req.is("application/json")) {
++    return res.status(404).json({ error: "Local agent record creation is disabled or request not allowed" });
++  }
++
++  const body: Record<string, unknown> = req.body && typeof req.body === "object" && !Array.isArray(req.body)
++    ? req.body : {};
++  if (body.tenantId !== undefined && body.tenantId !== "slt") {
++    return res.status(400).json({ error: "Only tenant slt can be used in this local demo" });
++  }
++  const trimmed = (name: string) => typeof body[name] === "string" ? (body[name] as string).trim() : "";
++  const displayName = trimmed("displayName");
++  const brandName = trimmed("brandName");
++  const publicAgentKey = trimmed("publicAgentKey");
++  const modelId = trimmed("modelId");
++  const welcomeMessage = trimmed("welcomeMessage");
++  const systemPrompt = trimmed("systemPrompt");
++  const knowledgeBaseRef = trimmed("knowledgeBaseRef");
++  if (!displayName || displayName.length > 100 || !modelId || modelId.length > 180 ||
++      brandName.length > 100 || welcomeMessage.length > 1000 ||
++      systemPrompt.length > 8000 || knowledgeBaseRef.length > 160 ||
++      (publicAgentKey && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(publicAgentKey))) {
++    return res.status(400).json({ error: "Invalid agent name, model ID, URL key or configuration field length" });
++  }
++  const stringArray = (name: string, max: number) =>
++    Array.isArray(body[name]) && (body[name] as unknown[]).length <= max &&
++    (body[name] as unknown[]).every(x => typeof x === "string" && x.length <= 150)
++      ? body[name] as string[] : null;
++  const toolIds = stringArray("toolIds", 25);
++  const enabledSubAgents = stringArray("enabledSubAgents", 10);
++  const suggestedPrompts = stringArray("suggestedPrompts", 15);
++  const supportedSpecialists = new Set(["general", "sales", "billing", "technical", "lead"]);
++  if (!toolIds || !enabledSubAgents || !suggestedPrompts ||
++      !enabledSubAgents.every(x => supportedSpecialists.has(x))) {
++    return res.status(400).json({ error: "Invalid agent list configuration" });
++  }
++
++  const agentId = `agent-${randomUUID()}`;
++  const createdAt = new Date().toISOString();
++  const item = {
++    tenantId: "slt", agentId, name: displayName, displayName, brandName,
++    modelId, defaultModel: modelId, publicAgentKey,
++    status: "draft", createdAt, updatedAt: createdAt,
++    welcomeMessage, systemPrompt, knowledgeBaseRef,
++    suggestedPrompts, toolIds, enabledSubAgents,
++    // Configuration is metadata until the runtime/publishing integration is implemented.
++    deploymentStatus: "NOT_DEPLOYED",
++  };
++  try {
++    const { PutCommand } = await import("@aws-sdk/lib-dynamodb");
++    await docClient.send(new PutCommand({
++      TableName: "omni-channel-agents",
++      Item: item,
++      ConditionExpression: "attribute_not_exists(tenantId) AND attribute_not_exists(agentId)",
++    }));
++    return res.status(201).json({ source: "localstack", tenantId: "slt", demoOnly: true, item });
++  } catch (error) {
++    console.error("[LocalAdminAgents] Could not create DRAFT agent record:", error);
++    return res.status(503).json({ error: "Could not save agent record to LocalStack DynamoDB" });
++  }
++});
++
+ // Read-only S3 source file inventory for the local SLT admin preview.
+ // An S3 object is NOT proof of a Bedrock Knowledge Base registration or successful indexing.
+--- a/customer-agent-mvp-source/frontend/admin.js
++++ b/customer-agent-mvp-source/frontend/admin.js
+@@ -23,7 +23,18 @@
+   async function request(path,options={}){
+     if(localAdminPreview){
+       if((options.method||"GET").toUpperCase()!=="GET"){
+-        throw new Error("Read-only local preview: admin changes are not connected to the backend.");
++        // Explicitly allow only agent-record creation in the restricted local demo.
++        if(path==="/v1/admin/agents" && options.method==="POST"){
++          const response=await fetch(apiBase+"/api/dev/admin/agents",{
++            method:"POST",
++            headers:{"Content-Type":"application/json","X-Local-Admin-Demo":"create-agent"},
++            body:options.body
++          });
++          const body=await response.json().catch(()=>({}));
++          if(!response.ok)throw new Error(body.error||`Agent creation failed (HTTP ${response.status})`);
++          return body;
++        }
++        throw new Error("This admin action is not available in the local preview.");
+       }
+       if(path==="/v1/admin/dashboard"){
+         try {
+@@ -115,7 +126,7 @@
+   }
+   function renderAll(){renderDashboard();renderAgents();renderKnowledge();renderTools();renderLiveAgents();renderChats();renderTeam();if(localAdminPreview)disablePreviewWrites()}
+   function disablePreviewWrites(){
+-    document.querySelectorAll('#adminApp button[data-open],#adminApp button[data-edit-agent],#adminApp button[data-publish],#adminApp button[data-delete-agent],#adminApp button[data-delete-kb],#adminApp button[data-upload],#adminApp button[data-sync],#adminApp button[data-edit-tool],#adminApp button[data-delete-tool]').forEach(button=>{
++    document.querySelectorAll('#adminApp button[data-open]:not([data-open="agent"]),#adminApp button[data-edit-agent],#adminApp button[data-publish],#adminApp button[data-delete-agent],#adminApp button[data-delete-kb],#adminApp button[data-upload],#adminApp button[data-sync],#adminApp button[data-edit-tool],#adminApp button[data-delete-tool]').forEach(button=>{
+       button.disabled=true;
+       button.title="Unavailable in read-only local preview";
+     });
+@@ -131,7 +142,7 @@
+     const banner=document.createElement("div");
+     banner.setAttribute("role","status");
+     banner.style.cssText="margin:18px 22px 0;padding:14px 18px;background:#fff4d8;color:#65420b;border:1px solid #f3dca6;border-radius:12px;line-height:1.5";
+-    banner.textContent="LOCAL READ-ONLY PREVIEW — Dashboard, AI Agents and Chat Monitor read SLT records from LocalStack. Knowledge Bases shows SLT S3 SOURCE FILES only (not Bedrock indexing). Tools and team still show SAMPLE DATA. No Cognito login or admin writes are enabled.";
++    banner.textContent="LOCAL DEVELOPMENT PREVIEW — AI agent DRAFT records can be created only when the backend explicitly enables local writes. No Cognito login, agent deployment or publishing. Other admin writes are disabled. Dashboard, AI Agents and Chat Monitor read SLT records from LocalStack; Knowledge Bases lists S3 source files. Tools and team show sample data.";
+     document.querySelector("#adminApp .content").before(banner);
+     $("#view-knowledge .page-heading h1").textContent="Knowledge source files (S3)";
+     $("#view-knowledge .page-heading p").textContent="SLT source files stored in LocalStack S3. Bedrock knowledge-base registration and indexing are not tracked.";
+@@ -163,7 +174,7 @@
+         return;
+       }
+       $("#agentsTable").innerHTML=table(["Agent","Public URL","Model","Record status","Actions"],state.agents.map(a=>{
+-        const publicUrl=a.publicAgentKey?`/chat.html?agent=${esc(a.publicAgentKey)}`:"Not configured";
++        const publicUrl=String(a.status).toUpperCase()==="DRAFT"?"Reserved only (not published)":a.publicAgentKey?`/chat.html?agent=${esc(a.publicAgentKey)}`:"Not configured";
+         const active=String(a.status).toUpperCase()==="ACTIVE";
+         return `<tr><td><strong>${esc(a.displayName)}</strong><br><small>${esc(a.agentId)}</small></td><td>${publicUrl}</td><td>${esc(a.modelId||"Not configured")}</td><td><span class="status-pill ${active?"ready":"offline"}">${esc(a.status)}</span></td><td><span class="type-pill">Read-only</span></td></tr>`;
+       }),"No SLT agent records");
+@@ -223,6 +234,9 @@
+     if(type==="liveAgent"){title="Invite live agent";html=`<div class="form-grid">${field("Full name","name")}${field("Email address","email","","email")}</div>`}
+     if(type==="member"){title="Invite workspace member";html=`<div class="form-grid">${field("Full name","name")}${field("Work email","email","","email")}<div class="field full-span"><label>Role</label><select name="role"><option value="LIVE_AGENT">Live agent</option><option value="COMPANY_ADMIN">Company admin</option></select></div></div>`}
+     if(type==="seatRequest"){title="Request additional seats";html=`<div class="form-grid">${field("Additional admin seats","adminSeats","0","number")}${field("Additional live-agent seats","liveAgentSeats","1","number")}<div class="field full-span"><label>Business reason</label><textarea name="reason" placeholder="Expected team growth, support volume, or rollout date"></textarea></div></div>`}
++    if(localAdminPreview && type==="agent" && !id){
++      html='<p role="status">Local demo: this form saves a DRAFT record to LocalStack only. It does not deploy a Bedrock agent, publish a chat URL, or activate tools.</p>'+html;
++    }
+     $("#modalTitle").textContent=title;$("#modalBody").innerHTML=html;$("#modalBackdrop").classList.remove("hidden");
+   }
+   function closeModal(){$("#modalBackdrop").classList.add("hidden");modalMode=null;editingId=null}

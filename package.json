@@ -7,6 +7,8 @@
   },
   "scripts": {
     "start": "npx tsx server.ts",
+    "start:payhere": "node --env-file=.env.payhere.local --import tsx server.ts",
+    "test:billing": "tsx ./scripts/test-sandbox-billing.ts",
     "build": "tsc",
     "test": "tsx ./scripts/test-all.ts && tsx ./scripts/test-tenant-resolver.ts && tsx ./scripts/test-tenant-onboarding.ts && tsx ./scripts/test-onboarding.ts && tsx ./scripts/test-router.ts && tsx ./scripts/test-ui-api-server.ts && tsx ./scripts/test-member4-ai-engine.ts && tsx ./scripts/test-unified-onboarding.ts",
     "test:agents": "tsx ./scripts/test-all.ts",

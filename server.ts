@@ -4,6 +4,7 @@ import path from "path";
 import { handleTenantRequest } from "./services/tenant-router/handler";
 import { handleHandoffApi } from "./services/handoff/handler";
 import { createLiveConsoleRouter } from "./services/handoff/live-console-router";
+import { createSandboxBillingRouter } from "./services/billing/sandbox-router";
 import { adjustActiveChats } from "./services/handoff/presence-manager";
 
 import { provisionPendingCompanyApproval } from "./services/onboarding/approval-workflow";
@@ -257,15 +258,16 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   const requireAuth = createRequireAuth(authOptions);
   const requireSuperAdmin = [requireAuth, requireRole("superadmin")] as const;
   const requireCompanyAdmin = [requireAuth, requireRole("company"), requireTenantScope()] as const;
-  const requireToolAdmin = [
+  const requireSignedCompany = [
     createRequireAuth({ ...authOptions, allowDemoTokens: false }),
     requireRole("company"),
     requireTenantScope(),
   ] as const;
   const library = new ToolLibrary((options.dbPath || DB_PATH) + ".agent-tools");
   if (isLocalDevAllowed()) {
+    app.use("/api/billing", createSandboxBillingRouter((options.dbPath || DB_PATH) + ".sandbox-payments.json", requireSignedCompany));
     app.use("/api", createAgentToolRouter(library, [
-      ...requireToolAdmin,
+      ...requireSignedCompany,
       (req, res, next) => {
         if (!isAgentUiOriginAllowed(req)) return res.status(404).json({ error: "Not found" });
         next();
@@ -881,7 +883,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   });
 
   // Tenant-scoped agent list.
-  app.get("/api/dev/admin/agents", ...requireToolAdmin, asyncRoute(async (req, res) => {
+  app.get("/api/dev/admin/agents", ...requireSignedCompany, asyncRoute(async (req, res) => {
     if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req)) {
       return res.status(404).json({ error: "Not found" });
     }
@@ -931,7 +933,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   }));
 
   // Create tenant-scoped DRAFT agent record (requires explicit opt-in flag + company admin token).
-  app.post("/api/dev/admin/agents", ...requireToolAdmin, asyncRoute(async (req, res) => {
+  app.post("/api/dev/admin/agents", ...requireSignedCompany, asyncRoute(async (req, res) => {
     const origin = req.headers.origin;
     const validOrigin = !origin || /^(http:\/\/(localhost|127\.0\.0\.1):(5173|3001|8080))$/.test(origin);
     if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req) || !validOrigin || !req.is("application/json")) {
@@ -1002,7 +1004,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   }));
 
   // Retrieve an agent's stored configuration for the authenticated tenant.
-  app.get("/api/dev/admin/agents/:agentId", ...requireToolAdmin, async (req, res) => {
+  app.get("/api/dev/admin/agents/:agentId", ...requireSignedCompany, async (req, res) => {
     if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req)) {
       return res.status(404).json({ error: "Not found" });
     }
@@ -1046,7 +1048,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
 
   // Preview is authenticated and tenant-scoped; a saved configuration is not a deployed model.
   const previewLimiter = new BoundedRateLimiter({ maxRequests: 20, windowMs: 60_000 });
-  app.post(["/api/dev/admin/agents/:agentId/local-preview", "/api/dev/admin/agents/:agentId/preview"], ...requireToolAdmin, async (req, res) => {
+  app.post(["/api/dev/admin/agents/:agentId/local-preview", "/api/dev/admin/agents/:agentId/preview"], ...requireSignedCompany, async (req, res) => {
     if (!isLocalDevAllowed() || !isAgentUiOriginAllowed(req) || !req.is("application/json")) {
       return res.status(404).json({ error: "Not found" });
     }

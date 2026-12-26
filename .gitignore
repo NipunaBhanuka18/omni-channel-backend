@@ -2,6 +2,9 @@ node_modules/
 .env
 .env.local
 .env.bedrock.local
+.env.payhere.local
+*.sandbox-payments.json
+*.sandbox-payments.json.tmp-*
 *.log
 
 # Terraform
