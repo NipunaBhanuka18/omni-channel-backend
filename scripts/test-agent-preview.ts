@@ -16,8 +16,9 @@ const tempDbPath = path.join(os.tmpdir(), `omni-preview-db-${Date.now()}.json`);
 const realDbPath = path.join(__dirname, "..", "db.json");
 fs.writeFileSync(tempDbPath, fs.readFileSync(realDbPath, "utf-8"));
 process.env.DB_PATH = tempDbPath;
+createApp({ dbPath: tempDbPath });
 
-import { app, getLocalSessionTokenService } from "../server";
+import { app, getLocalSessionTokenService, createApp } from "../server";
 
 async function main() {
   const realFetch = globalThis.fetch.bind(globalThis);
@@ -54,7 +55,7 @@ async function main() {
       realFetch(base + p, { method: "POST", headers: headers(tenant), body: JSON.stringify(body) });
 
     const newDraft = {
-      displayName: "FAQ Test",
+      displayName: "tenant-preview-a",
       modelId: "amazon.nova-lite-v1:0",
       welcomeMessage: "Hello from our test company!",
       enabledSubAgents: [],

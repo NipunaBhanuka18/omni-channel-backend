@@ -1438,6 +1438,10 @@ const limitPublicChatMessages = createRateLimitMiddleware(publicChatMessageLimit
 });
 
 function extractSessionToken(req: express.Request): string | null {
+  // Session tokens are accepted only via header transport (x-session-token or
+  // Authorization: Bearer). URL query-parameter acceptance is intentionally
+  // removed: tokens in query strings are logged by proxies, browsers, and
+  // server access logs, which is a credential-exposure risk.
   const tokenHeader = req.headers["x-session-token"];
   if (typeof tokenHeader === "string" && tokenHeader.trim()) return tokenHeader.trim();
   const authHeader = req.headers.authorization;
@@ -1447,9 +1451,6 @@ function extractSessionToken(req: express.Request): string | null {
   }
   if (typeof req.body?.sessionToken === "string" && req.body.sessionToken.trim()) {
     return req.body.sessionToken.trim();
-  }
-  if (typeof req.query?.sessionToken === "string" && req.query.sessionToken.trim()) {
-    return req.query.sessionToken.trim();
   }
   return null;
 }
@@ -1702,6 +1703,7 @@ app.post(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requir
     guardrailIdentifier: body.guardrailIdentifier,
     guardrailVersion: body.guardrailVersion,
     theme: body.theme || { primaryColor: "#005EB8" },
+    previewFaq: validatedFaq,
   };
 
   const record: AgentConfig & { toolIds?: string[] } = { ...agentConfig, toolIds };

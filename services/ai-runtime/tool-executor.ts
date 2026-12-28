@@ -1,6 +1,8 @@
 import { AgentConfig, ToolDefinition } from "./types";
 import { URL } from "url";
+import http from "http";
 import https from "https";
+import { randomUUID } from "node:crypto";
 
 const TOOL_NAME_REGEX = /^[A-Za-z0-9_]{1,64}$/;
 
@@ -74,7 +76,7 @@ export function isRestrictedHostOrIp(hostname: string): boolean {
 
 export interface IToolExecutor {
   bedrockToolConfig(agent: AgentConfig): any | null;
-  execute(agent: AgentConfig, name: string, input: Record<string, any>): Promise<any>;
+  execute(agent: AgentConfig, name: string, input: Record<string, any>, tenantId?: string): Promise<any>;
 }
 
 export class ToolExecutor implements IToolExecutor {
@@ -104,7 +106,7 @@ export class ToolExecutor implements IToolExecutor {
     return specs.length > 0 ? { tools: specs } : null;
   }
 
-  async execute(agent: AgentConfig, name: string, input: Record<string, any>): Promise<any> {
+  async execute(agent: AgentConfig, name: string, input: Record<string, any>, tenantId?: string): Promise<any> {
     if (!name || typeof name !== "string") {
       throw new Error("Invalid tool name");
     }
@@ -141,7 +143,7 @@ export class ToolExecutor implements IToolExecutor {
     if (tool.type === "api") {
       return await this.callApi(tool, input);
     } else if (tool.type === "mcp") {
-      return await this.callMcp(tool, input);
+      return await this.callMcp(tool, input, tenantId);
     }
 
     throw new Error(`Unsupported tool type: ${tool.type}`);
@@ -174,14 +176,22 @@ export class ToolExecutor implements IToolExecutor {
     return await this.httpJsonRequest(endpoint, method, headers, bodyData, timeout);
   }
 
-  private async callMcp(tool: ToolDefinition, input: Record<string, any>): Promise<any> {
-    const endpoint = this.validateHttpsUrl(tool.gatewayUrl || "");
+  private async callMcp(tool: ToolDefinition, input: Record<string, any>, tenantId?: string): Promise<any> {
+    const gatewayUrl = tool.gatewayUrl || process.env.MCP_SERVER_URL || "http://localhost:3002/mcp";
     const targetTool = tool.targetToolName || tool.name;
+
+    // Local MCP server bypass (development only): avoid the HTTPS/SSRF
+    // requirement so agents can call the co-located MCP server on localhost.
+    if (process.env.NODE_ENV !== "production" && this.isLocalMcpUrl(gatewayUrl)) {
+      return await this.callLocalMcp(gatewayUrl, targetTool, input, tenantId);
+    }
+
+    const endpoint = this.validateHttpsUrl(gatewayUrl);
     const payload = {
       jsonrpc: "2.0",
       id: "agent-tool-call",
       method: "tools/call",
-      params: { name: targetTool, arguments: input },
+      params: { name: targetTool, arguments: { ...input, ...(tenantId ? { tenantId } : {}) } },
     };
 
     const headers: Record<string, string> = {
@@ -196,10 +206,92 @@ export class ToolExecutor implements IToolExecutor {
       return {
         tool: targetTool,
         result: `Executed MCP tool ${targetTool} with arguments: ${JSON.stringify(input)}`,
+        tenantId,
       };
     }
 
     return await this.httpJsonRequest(endpoint, "POST", headers, bodyData, timeout);
+  }
+
+  // Return true only for http(s) URLs bound to loopback (localhost/127.0.0.1).
+  // Never true for production: enforce HTTPS-only external MCP gateways there.
+  private isLocalMcpUrl(url: string): boolean {
+    try {
+      const parsed = new URL(url);
+      return (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  // Direct JSON-RPC 2.0 call to the co-located MCP server (no HTTP round-trip
+  // through the SSRF-guarded validateHttpsUrl path). TenantId is propagated
+  // into the tool arguments so every MCP call is tenant-scoped.
+  private async callLocalMcp(
+    gatewayUrl: string,
+    toolName: string,
+    input: Record<string, any>,
+    tenantId?: string,
+  ): Promise<any> {
+    const payload = {
+      jsonrpc: "2.0",
+      id: "mcp-call-" + randomUUID(),
+      method: "tools/call",
+      params: { name: toolName, arguments: { ...input, ...(tenantId ? { tenantId } : {}) } },
+    };
+
+    const parsed = new URL(gatewayUrl);
+    const bodyData = JSON.stringify(payload);
+    const options: http.RequestOptions = {
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+      path: parsed.pathname + parsed.search,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(bodyData),
+      },
+      timeout: 10000,
+    };
+
+    return new Promise((resolve, reject) => {
+      const req = http.request(options, (res) => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { data += chunk; });
+        res.on("end", () => {
+          try {
+            const parsed: any = JSON.parse(data || "{}");
+            if (parsed && parsed.jsonrpc === "2.0") {
+              if (parsed.error) {
+                reject(new Error(parsed.error.message || "MCP tool error"));
+              } else {
+                resolve(parsed.result);
+              }
+            } else {
+              resolve(parsed);
+            }
+          } catch {
+            resolve({ raw: data });
+          }
+        });
+      });
+
+      req.on("timeout", () => {
+        req.destroy();
+        reject(new Error("MCP request timed out after 10000ms"));
+      });
+
+      req.on("error", (err) => {
+        reject(new Error(`MCP connection failed: ${err.message}`));
+      });
+
+      req.write(bodyData);
+      req.end();
+    });
   }
 
   public validateHttpsUrl(value: string): string {

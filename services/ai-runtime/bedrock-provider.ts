@@ -123,7 +123,7 @@ export class AwsBedrockRuntimeAdapter implements IBedrockRuntime {
 
           const { name, toolUseId, input } = toolUse;
           try {
-            const toolResult = await toolExecutor.execute(agent, name, input || {});
+            const toolResult = await toolExecutor.execute(agent, name, input || {}, agent.tenantId);
             results.push({
               toolResult: {
                 toolUseId,
@@ -186,7 +186,7 @@ export class DeterministicMockBedrockAdapter implements IBedrockRuntime {
       const balanceTool = agent.tools.find((t) => t.enabled && t.name.includes("balance"));
       if (balanceTool) {
         try {
-          const res = await toolExecutor.execute(agent, balanceTool.name, { accountNumber: "SLT-9982-555" });
+          const res = await toolExecutor.execute(agent, balanceTool.name, { accountNumber: "SLT-9982-555" }, agent.tenantId);
           toolEvents.push({ name: balanceTool.name, status: "success" });
           return {
             text: `[${agent.displayName}]: Your current balance is LKR 4,500.00 (Due: 2026-09-15). Retrieved using ${balanceTool.name}.`,

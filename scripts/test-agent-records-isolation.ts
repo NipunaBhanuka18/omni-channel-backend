@@ -43,7 +43,7 @@ async function main() {
     const createRes = await fetch(`${base}/api/dev/admin/agents`, {
       method: "POST",
       headers: headers("tenant-iso-a"),
-      body: JSON.stringify({ tenantId: "tenant-iso-a", displayName: "Tenant A Support", modelId: "amazon.nova-lite-v1:0" }),
+      body: JSON.stringify({ tenantId: "tenant-iso-a", displayName: "tenant-iso-a", modelId: "amazon.nova-lite-v1:0" }),
     });
     assert.equal(createRes.status, 201);
     const created: any = await createRes.json();
