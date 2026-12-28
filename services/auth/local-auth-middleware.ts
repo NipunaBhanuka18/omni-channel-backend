@@ -32,6 +32,8 @@ export interface RequireAuthOptions {
   getTokenService?: () => LocalSessionTokenService;
   getCognitoVerifier?: () => CognitoJwtVerifier | null;
   isLocalTokensAllowed?: () => boolean;
+  // When false, local demo/dev tokens are rejected even in local development.
+  allowDemoTokens?: boolean;
 }
 
 const TENANT_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -86,7 +88,7 @@ export function createRequireAuth(
             error: "Invalid or expired authentication token",
           });
         }
-      } else if (localTokensAllowed && (token.startsWith("dev-token-") || token === "token-user-1")) {
+      } else if (localTokensAllowed && options.allowDemoTokens !== false && (token.startsWith("dev-token-") || token === "token-user-1")) {
         const isSuper = token.includes("superadmin") || token.includes("staff");
         const role: LocalAuthRole = isSuper ? "superadmin" : token.includes("agent") ? "live_agent" : "company";
         const assignedTenant = role === "superadmin" ? undefined : (token.includes("tenant-001") ? "tenant-001" : "slt");

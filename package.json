@@ -6,6 +6,8 @@
     "doc": "docs"
   },
   "scripts": {
+    "start:payhere": "node --env-file=.env.payhere.local --import tsx server.ts",
+    "test:billing": "tsx ./scripts/test-sandbox-billing.ts",
     "build": "tsc",
     "start": "npx tsx server.ts",
     "test": "tsx ./scripts/test-all.ts && tsx ./scripts/test-tenant-resolver.ts && tsx ./scripts/test-tenant-onboarding.ts && tsx ./scripts/test-import-safety.ts && tsx ./scripts/test-onboarding.ts && tsx ./scripts/test-router.ts && tsx ./scripts/test-ui-api-server.ts && tsx ./scripts/test-registration-workflows.ts && tsx ./scripts/test-member4-ai-engine.ts && tsx ./scripts/test-auth-security.ts && tsx ./scripts/test-endpoint-hardening.ts && tsx ./scripts/test-automatic-onboarding.ts && tsx ./scripts/test-ai-runtime.ts && tsx ./scripts/test-offline-preview.ts && tsx ./scripts/test-bedrock-preview.ts && tsx ./scripts/test-llama-preview.ts && tsx ./scripts/test-dynamodb-config.ts && tsx ./scripts/test-migrate-local-dynamodb.ts && tsx ./scripts/test-agent-preview.ts && tsx ./scripts/test-agent-records-isolation.ts",

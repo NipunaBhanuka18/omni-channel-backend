@@ -20,3 +20,13 @@ build/
 # Deployment Archives
 *.zip
 infra/lambda/*.zip
+
+# Live console & agent tool stores (Ported: shared tenant inbox / agent preview)
+*.live-console.json
+*.live-console.json.tmp-*
+*.agent-tools/
+
+# PayHere payment sandbox (Ported: PayHere sandbox)
+.env.payhere.local
+*.sandbox-payments.json
+*.sandbox-payments.json.tmp-*

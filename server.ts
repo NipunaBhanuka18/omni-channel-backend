@@ -32,6 +32,13 @@ import { BoundedRateLimiter, createRateLimitMiddleware } from "./services/auth/b
 import { redactRegistrationCredentials } from "./services/onboarding/registration-privacy";
 import { offlineReply } from "./services/agent-preview/offline-preview";
 import { LocalModelError, replyWithLocalModel } from "./services/agent-preview/llama-runtime";
+import { GetCommand } from "@aws-sdk/lib-dynamodb";
+import { docClient } from "./agents/utils/dynamo-client";
+import { ToolLibrary, ToolError, connectedTools, toolSummaries, validateSelection } from "./services/agent-preview/tool-library";
+import { asyncRoute, createAgentToolRouter, toolErrorHandler } from "./services/agent-preview/tool-router";
+import { answerFromTools } from "./services/agent-preview/tool-answer";
+import { createLiveConsoleRouter } from "./services/handoff/live-console-router";
+import { createSandboxBillingRouter } from "./services/billing/sandbox-router";
 
 export interface AgentPreviewRuntime {
   respond(input: {
@@ -62,9 +69,124 @@ export function getLocalSessionTokenService(): LocalSessionTokenService {
   return cachedLocalTokenService;
 }
 
-export const requireAuth = createRequireAuth({
-  getTokenService: getLocalSessionTokenService,
+type CognitoVerifier = ReturnType<typeof createCognitoJwtVerifierFromEnv>;
+
+// createApp() builds an Express app bound to an isolated database path and
+// token service so tests (and local dev) can run without touching the
+// default repo database. Auth resolution reads the options below per
+// request, so createApp() may be called more than once in one process.
+let effectiveDbPath: string | undefined;
+let effectiveTokenService: LocalSessionTokenService | null = null;
+let effectiveCognitoVerifier: CognitoVerifier | null = null;
+let cognitoVerifierFromOptions = false;
+let library!: ToolLibrary;
+
+// Ported routers are mounted on the shared `app` from createApp(). Each call
+// may bind a different database path and environment, so previously mounted
+// ported layers are removed first instead of stacking up (the first mount
+// would otherwise shadow every later one).
+let portedLayers: any[] = [];
+function removePortedMounts(): void {
+  const stack: any[] = (app as any)._router?.stack || [];
+  for (const layer of portedLayers) {
+    const index = stack.indexOf(layer);
+    if (index >= 0) stack.splice(index, 1);
+  }
+  portedLayers = [];
+}
+function mountPorted(path: string, router: express.Router): void {
+  app.use(path, router);
+  const stack: any[] = (app as any)._router.stack;
+  portedLayers.push(stack[stack.length - 1]);
+}
+
+export interface CreateAppOptions {
+  dbPath?: string;
+  tokenService?: LocalSessionTokenService;
+  cognitoVerifier?: CognitoVerifier | null;
+}
+
+export function createApp(options: CreateAppOptions = {}): express.Express {
+  const resolvedDbPath = options.dbPath ?? getDbPath();
+  effectiveDbPath = resolvedDbPath;
+  effectiveTokenService = options.tokenService ?? null;
+  effectiveCognitoVerifier = options.cognitoVerifier ?? null;
+  cognitoVerifierFromOptions = options.cognitoVerifier !== undefined;
+
+  // Per-call tool library bound to the resolved database path.
+  library = new ToolLibrary(resolvedDbPath + ".agent-tools");
+
+  removePortedMounts();
+
+  // ---- Ported: agent tools, live console and PayHere sandbox (local development only) ----
+  if (isLocalDevAllowed()) {
+    mountPorted(
+      "/api/billing",
+      createSandboxBillingRouter(getDbPath() + ".sandbox-payments.json", requireToolAdmin),
+    );
+    mountPorted("/api", createAgentToolRouter(library, [
+      ...requireToolAdmin,
+      (req, res, next) => {
+        if (!isAgentUiOriginAllowed(req)) return res.status(404).json({ error: "Not found" });
+        next();
+      },
+    ]));
+    const consolePath =
+      process.env.LIVE_CONSOLE_STORE_PATH?.trim() ||
+      (isLocalDevAllowed() ? getDbPath() + ".live-console.json" : undefined);
+    if (consolePath) {
+      mountPorted(
+        "/api",
+        createLiveConsoleRouter({
+          storePath: consolePath,
+          authenticate: createRequireAuth({ ...authOptions, allowDemoTokens: false }),
+          limitHandoffRequests,
+          async tenantExists(tenantId: string) {
+            const { users, registrations } = readDB();
+            if (
+              users.some((user: any) => user.tenantId === tenantId && ["company", "live_agent"].includes(user.role)) ||
+              registrations.some((reg: any) => reg.status === "Approved" &&
+                (reg.tenantId || deriveTenantId(reg.companySlug, reg.companyName)) === tenantId) ||
+              inMemoryTenants.get(tenantId)?.status === "active"
+            ) return true;
+            try {
+              const { Item } = await docClient.send(new GetCommand({
+                TableName: process.env.TENANTS_TABLE || "omni-channel-tenants",
+                Key: { tenantId },
+              }));
+              return String(Item?.status).toLowerCase() === "active";
+            } catch (error: any) {
+              if (error?.name === "ResourceNotFoundException") return false;
+              // No LocalStack / tenant table reachable in local dev: treat the
+              // tenant as not active (fail closed: visitor chats are refused).
+              const message = String(error?.message || "");
+              if (error?.code === "ECONNREFUSED" || error?.name === "ECONNREFUSED" || /ECONNREFUSED|connection refused/i.test(message)) {
+                return false;
+              }
+              throw error;
+            }
+          },
+        }),
+      );
+    }
+  }
+
+  // Error handling for the ported routers: mounted here (after the ported
+  // routes above) so WebsiteImportError/ToolError become JSON responses
+  // instead of falling through to Express's default handler.
+  app.use(toolErrorHandler);
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (res.headersSent) return _next(err);
+    res.status(err?.status || 500).json({ success: false, error: err?.message || "Internal server error" });
+  });
+
+  return app;
+}
+
+const authOptions = {
+  getTokenService: () => effectiveTokenService ?? getLocalSessionTokenService(),
   getCognitoVerifier: () => {
+    if (cognitoVerifierFromOptions) return effectiveCognitoVerifier;
     try {
       return createCognitoJwtVerifierFromEnv();
     } catch {
@@ -72,11 +194,18 @@ export const requireAuth = createRequireAuth({
     }
   },
   isLocalTokensAllowed: () => process.env.NODE_ENV !== "production" && process.env.IS_LOCAL !== "false",
-});
+};
+export const requireAuth = createRequireAuth(authOptions);
 
 export const requireSuperAdmin = [requireAuth, requireRole("superadmin")];
 export const requireCompanyAdmin = [requireAuth, requireRole("company"), requireTenantScope()];
 export const requireAgentOrCompany = [requireAuth, requireRole("live_agent", "company"), requireTenantScope()];
+// Agent-tool, live-console and billing routes disallow local demo tokens: fail-closed admin scope.
+export const requireToolAdmin = [
+  createRequireAuth({ ...authOptions, allowDemoTokens: false }),
+  requireRole("company"),
+  requireTenantScope(),
+] as const;
 
 const registrationLimiter = new BoundedRateLimiter({
   maxRequests: 30,
@@ -88,8 +217,24 @@ const limitRegistrations = createRateLimitMiddleware(registrationLimiter, {
 });
 
 function getDbPath(): string {
-  return process.env.DB_PATH || path.join(__dirname, "db.json");
+  return effectiveDbPath ?? (process.env.DB_PATH || path.join(__dirname, "db.json"));
 }
+
+function isLocalDevAllowed(): boolean {
+  return process.env.NODE_ENV !== "production" && process.env.IS_LOCAL !== "false";
+}
+
+function isAgentUiOriginAllowed(req: express.Request): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    return /^http:\/\/(localhost|127\.0\.0\.1):(5173|3001|8080)$/.test(origin);
+  } catch {
+    return false;
+  }
+}
+
+const limitHandoffRequests = createRateLimitMiddleware(new BoundedRateLimiter({ maxRequests: 30, windowMs: 60_000 }));
 
 // Initialize baseline tenant DynamoDB/in-memory records
 provisionTenantResources().catch((err) => {
@@ -146,6 +291,7 @@ function writeDB(data: any) {
 
 // Ensure DB exists on startup
 readDB();
+
 
 // ==========================================
 // 1. AUTHENTICATION ROUTES
@@ -1517,12 +1663,22 @@ app.post(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requir
   if (body.tenantId && body.tenantId !== tenantId) {
     return res.status(403).json({ success: false, error: "Tenant mismatch in agent payload" });
   }
+  // Ported agent-tool surface: an agent's display name must resolve to the
+  // caller's own tenant (shared tenant inbox, no cross-tenant agents).
+  if (req.path === "/api/dev/admin/agents") {
+    const displayName =
+      typeof body.displayName === "string" ? body.displayName : typeof body.name === "string" ? body.name : undefined;
+    if (typeof displayName === "string" && displayName.toLowerCase() !== tenantId) {
+      return res.status(400).json({ success: false, error: "Agent display name must match the current tenant." });
+    }
+  }
   const validatedFaq = validatePreviewFaq(body.previewFaq);
   if (validatedFaq === null) {
     return res.status(400).json({ success: false, error: "Each previewFaq item must include both question and answer" });
   }
   const agentId = body.agentId || `agent-${tenantId}-${Date.now().toString(36)}`;
   const publicAgentKey = (body.publicAgentKey || `${tenantId}-${agentId}`).toLowerCase();
+  const toolIds = Array.isArray(body.toolIds) ? body.toolIds.filter((id: unknown) => typeof id === "string") : [];
 
   const agentConfig: AgentConfig = {
     tenantId,
@@ -1539,7 +1695,6 @@ app.post(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requir
     suggestedPrompts: Array.isArray(body.suggestedPrompts)
       ? body.suggestedPrompts.filter((p: unknown) => typeof p === "string" && p.trim())
       : [],
-    previewFaq: validatedFaq,
     tools: body.tools || [],
     forms: body.forms || [],
     knowledgeBaseId: body.knowledgeBaseId,
@@ -1549,11 +1704,12 @@ app.post(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requir
     theme: body.theme || { primaryColor: "#005EB8" },
   };
 
-  await agentRepository.saveAgent(agentConfig);
+  const record: AgentConfig & { toolIds?: string[] } = { ...agentConfig, toolIds };
+  await agentRepository.saveAgent(record as unknown as AgentConfig);
   return res.status(201).json({
     success: true,
-    item: agentConfig,
-    agent: agentConfig,
+    item: { ...agentConfig, toolIds },
+    agent: { ...agentConfig, toolIds },
   });
 });
 
@@ -1650,9 +1806,13 @@ app.post(
       return res.status(429).json({ error: "Your company has reached its preview limit. Try again in a minute." });
     }
 
+    const body = req.body || {};
     const modelPath = process.env.OMNI_PREVIEW_GGUF?.trim();
     const executablePath = process.env.OMNI_LLAMA_CLI?.trim();
     try {
+      const tools = connectedTools(library.list(tenantId), (agent as any).toolIds);
+      const answer = answerFromTools(tools, message, body?.toolId);
+      if (answer) return res.json({ ...answer, mode: getLocalPreviewMode() });
       if (modelPath && executablePath) {
         const reply = await replyWithLocalModel({
           executablePath,
@@ -1671,6 +1831,9 @@ app.post(
       });
       return res.json({ reply, mode: "guided" });
     } catch (error) {
+      if (error instanceof ToolError) {
+        return res.status(error.status).json({ error: error.message });
+      }
       if (error instanceof LocalModelError) {
         return res.status(error.status).json({ error: error.message });
       }
@@ -1885,38 +2048,6 @@ app.post("/api/dev/live/conversations/:sessionId/close", ...requireAgentOrCompan
   return res.json({ success: true, sessionId: session.sessionId, status: "CLOSED" });
 });
 
-// Tools admin endpoints
-const inMemoryTools: Map<string, any[]> = new Map();
-app.get(["/api/dev/admin/tools", "/v1/admin/tools", "/api/tools"], ...requireCompanyAdmin, (req, res) => {
-  const tenantId = req.authorizedTenantId!;
-  const items = inMemoryTools.get(tenantId) || [
-    {
-      name: "check_balance",
-      type: "api",
-      description: "Query customer account balance",
-      enabled: true,
-      endpoint: "https://mock.internal/api/billing/balance",
-    },
-  ];
-  return res.json({ success: true, items });
-});
-
-app.post(["/api/dev/admin/tools", "/v1/admin/tools", "/api/tools"], ...requireCompanyAdmin, (req, res) => {
-  const tenantId = req.authorizedTenantId!;
-  const body = req.body || {};
-  const toolItem = {
-    name: body.name,
-    type: body.type || "api",
-    description: body.description || "",
-    enabled: body.enabled ?? true,
-    endpoint: body.endpoint,
-    method: body.method || "POST",
-  };
-  const list = inMemoryTools.get(tenantId) || [];
-  list.push(toolItem);
-  inMemoryTools.set(tenantId, list);
-  return res.status(201).json({ success: true, item: toolItem });
-});
 
 // ==========================================
 // 7. AGENT CHAT DISPATCH PIPELINE
@@ -1956,9 +2087,15 @@ app.post(["/api/tenant/route", "/api/agent"], async (req, res) => {
   }
 });
 
+app.use(toolErrorHandler);
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (res.headersSent) return _next(err);
+  res.status(err?.status || 500).json({ success: false, error: err?.message || "Internal server error" });
+});
+
 let server: any = null;
 if (require.main === module) {
-  server = app.listen(PORT, () => {
+  server = createApp().listen(PORT, () => {
     console.log(`🚀 omni-channel-backend API Server running at http://localhost:${PORT}`);
   });
 }
