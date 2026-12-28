@@ -1,5 +1,20 @@
+import fs from "fs";
+import os from "os";
+import path from "path";
+
 process.env.NODE_ENV = "test";
 process.env.ALLOW_MOCK_AUTH = "true";
+
+// Use isolated temporary database file to prevent mutating tracked db.json
+const tempDbPath = path.join(
+  os.tmpdir(),
+  `omni-test-db-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
+);
+const realDbPath = path.join(__dirname, "..", "db.json");
+if (fs.existsSync(realDbPath)) {
+  fs.copyFileSync(realDbPath, tempDbPath);
+}
+process.env.DB_PATH = tempDbPath;
 
 import { app } from "../server";
 
@@ -31,10 +46,15 @@ async function runUiServerTests() {
   }
 
   // Helper for HTTP requests
-  async function api(path: string, options: { method?: string; body?: any } = {}) {
+  async function api(path: string, options: { method?: string; body?: any; token?: string; headers?: Record<string, string> } = {}) {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+      ...(options.headers || {}),
+    };
     const res = await fetch(`${baseUrl}${path}`, {
       method: options.method || "GET",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
     });
     const json = await res.json().catch(() => ({}));
@@ -42,9 +62,9 @@ async function runUiServerTests() {
   }
 
   try {
-    // TEST 1: Dashboard Stats
+    // TEST 1: Dashboard Stats (Super Admin Protected)
     console.log("--- Test 1: Admin Console Stats Endpoint ---");
-    const statsRes = await api("/api/stats");
+    const statsRes = await api("/api/stats", { token: "dev-token-superadmin" });
     assert(
       "GET /api/stats returns 200 with dashboard metric counters",
       statsRes.status === 200 && statsRes.data.totalAvailability !== undefined && statsRes.data.activeAgentsCount === 12,
@@ -57,6 +77,7 @@ async function runUiServerTests() {
       method: "POST",
       body: { email: "superadmin@slt.lk", password: "admin123" },
     });
+    const adminToken = loginRes.data.token;
     assert(
       "POST /api/auth/login returns 200 with auth token and superadmin role",
       loginRes.status === 200 && loginRes.data.success === true && loginRes.data.user?.role === "superadmin",
@@ -65,14 +86,16 @@ async function runUiServerTests() {
 
     // TEST 3: Company Registration Submission
     console.log("\n--- Test 3: Company Registration Submission ---");
+    const testCompanySlug = `hemas-${Date.now().toString().slice(-4)}`;
     const regRes = await api("/api/registrations", {
       method: "POST",
       body: {
-        companyName: "Hemas Holdings",
-        companySlug: "hemas",
-        companyEmail: "admin@hemas.com",
+        companyName: `Hemas Enterprise ${testCompanySlug}`,
+        companySlug: testCompanySlug,
+        companyEmail: `admin@${testCompanySlug}.com`,
         tier: "Enterprise",
         channels: ["Web", "WhatsApp"],
+        requireApproval: true,
       },
     });
     const regId = regRes.data.registration?.id;
@@ -86,6 +109,7 @@ async function runUiServerTests() {
     console.log("\n--- Test 4: Registration Approval & Auto-Provisioning ---");
     const approveRes = await api(`/api/registrations/${regId}/status`, {
       method: "PUT",
+      token: adminToken,
       body: { status: "Approved" },
     });
     assert(
@@ -100,6 +124,7 @@ async function runUiServerTests() {
     console.log("\n--- Test 5: Live Agent Console - Go Online ---");
     const onlineRes = await api("/api/agent/presence/online", {
       method: "POST",
+      token: "dev-token-live-agent",
       body: { tenantId: "slt", agentId: "live-agent-01", connectionId: "conn-socket-99" },
     });
     assert(
@@ -129,6 +154,7 @@ async function runUiServerTests() {
     console.log("\n--- Test 7: Live Agent Console - Resolve Session ---");
     const resolveRes = await api("/api/chat/handoff/resolve", {
       method: "POST",
+      token: "dev-token-live-agent",
       body: {
         tenantId: "slt",
         sessionId: "sess-web-customer-777",
@@ -145,6 +171,7 @@ async function runUiServerTests() {
     console.log("\n--- Test 8: Workspace Portal KB Document Upload ---");
     const uploadRes = await api("/api/workspace/upload-doc", {
       method: "POST",
+      token: "dev-token-company",
       body: {
         tenantId: "slt",
         documentName: "fiber-troubleshooting-v2.txt",
@@ -172,6 +199,13 @@ async function runUiServerTests() {
     console.log("================================================================");
   } finally {
     server.close();
+    if (fs.existsSync(tempDbPath)) {
+      try {
+        fs.unlinkSync(tempDbPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
   }
 
   if (failed > 0) {

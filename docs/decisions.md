@@ -550,3 +550,250 @@ Two independently-built "tenant prefix" conventions in the same bucket is exactl
 ### Verification
 
 `scripts/test-onboarding.ts` updated to assert the new `tenants/acme-corp/.kb-prefix` key and `tenants/acme-corp/` prefix; still 24/24 passing. `tsc --noEmit` clean (excluding the 4 pre-existing unrelated errors in Member 3/4's `create-handoff-resources.ts`, `test-fetch-kb-doc.ts`, `test-member4-ai-engine.ts`, `test-ui-api-server.ts`, which predate this change and are outside this scope).
+
+---
+
+## ADR-018: Automatic Company Workspace Onboarding & Tenant Provisioning (Supervisor Directive)
+
+- **Status**: Accepted
+- **Date**: 2026-11-11
+- **Scope**: `server.ts`, `services/onboarding/register-tenant.ts`, `shared/types/onboarding.ts`, `shared/utils/tenant-name.ts`, `scripts/test-automatic-onboarding.ts`
+- **Source**: Project owner's authoritative report of supervisor Tharusha's steering meeting direction.
+
+### Context
+
+Prior to this decision (Tasks 06–09), new company workspace registrations entered a mandatory manual review state (`status: "Pending"`). A platform Super Admin was required to review and approve each application via `PATCH /api/registrations/:id` before tenant infrastructure was provisioned or the company administrator was permitted to log in.
+
+Supervisor Tharusha instructed the team that ordinary companies must no longer wait for manual Super Admin approval. The target platform onboarding pipeline requires:
+`Company Registration -> Automated Validation -> Secure Identity/Account Setup -> Tenant Provisioning -> Active Workspace -> Company Admin Dashboard`.
+
+### Decision
+
+1. **Autonomous Provisioning Pipeline**:
+   - `POST /api/registrations` now executes automatic tenant provisioning immediately upon validating company inputs.
+   - Automatically derives normalized tenant slug (`deriveTenantId(cleanSlug)` -> `tenant-{slug}`).
+   - Rejects reserved slugs (`slt`, `admin`, `system`, `api`, `platform`, `root`, `superadmin`).
+   - Rejects duplicate company names (case & whitespace normalized) and existing tenant slugs with `409 Conflict`.
+   - Provisions DynamoDB records in `omni-channel-tenants` and `omni-channel-agents` (default support specialist).
+   - Provisions S3 knowledge-base prefix (`tenants/{tenantId}/welcome.txt` and `.kb-prefix`).
+   - Hashes administrator passwords using `scrypt-v2` with cryptographically random salts. Plaintext passwords and hashes are never returned in responses.
+   - Activates the tenant partition immediately with `status: "Active"` and `provisioningStatus: "ACTIVE"`.
+   - Returns HTTP `201 Created` with tenant metadata, company admin profile, and initial local session token so the frontend can redirect the administrator directly to their workspace dashboard.
+
+2. **Concurrency & Idempotency Safeguards**:
+   - In-memory concurrency locks (`inFlightRegistrations`) ensure simultaneous registration attempts on identical slugs produce exactly one `201 Created` and one `409 Conflict`.
+   - Idempotency keys (`idempotency-key` header) replay previously provisioned workspace responses without duplicating resources.
+   - Bounded sliding-window rate limiting (`registrationLimiter`) prevents unauthenticated flood attacks.
+
+3. **Super Admin Operational Role Retained**:
+   - Super Admin manual approval is removed from the critical onboarding path for ordinary companies.
+   - Administrative endpoints (`GET /api/registrations`, `PATCH /api/registrations/:id`, `DELETE /api/registrations/:id`) are retained for operational governance: suspending rogue tenants (`status: "Suspended"`), reactivating accounts (`status: "Active"`), rejecting spam, and reviewing enterprise manual compliance applications (`requireApproval: true`).
+   - Historical pending registrations in `db.json` remain untouched and are not silently auto-activated.
+
+4. **Lifecycle States Defined**:
+   - `REGISTERING`: Initial receipt, rate-check, and syntactic validation.
+   - `PROVISIONING`: Resource partitioning across DynamoDB, S3, and identity stores.
+   - `ACTIVE`: Fully provisioned, tenant active, admin account authenticated.
+   - `SUSPENDED`: Administratively halted by Super Admin; access blocked.
+   - `FAILED`: Provisioning failed; partial writes rolled back; fails closed.
+   - `PENDING`: Historical or enterprise manual review registrations.
+
+5. **Local vs AWS Behavior**:
+   - Local: Synchronous in-process orchestration using mock AWS clients or LocalStack with fallback to in-memory tables.
+   - AWS: Step Functions state machine (`infra/step-functions/tenant-onboarding.asl.json`) invokes Lambda tasks with Cognito AdminCreateUser and DynamoDB conditional puts.
+
+### Frontend Contract Impact
+
+- `POST /api/registrations` returns `{ success: true, registration, token, user, nextAction: "WORKSPACE_DASHBOARD" }`.
+- Modern frontend (`Register.tsx`) checks `if (data.token && data.user) { login(data.user, data.token); navigate('/dashboard'); }`, entering the dashboard immediately without landing on `/register-success`.
+- `POST /api/auth/login` permits company admins to log in once `status === "Active" || status === "Approved"`.
+
+### Verification
+
+- Comprehensive test suite `scripts/test-automatic-onboarding.ts` verifying all 18 requirements: 30/30 passed.
+- Full 12-suite regression harness (`npm test`): 152/152 assertions passed across all 12 suites, executed twice consecutively with exit code 0.
+- `terraform -chdir=infra validate` clean.
+- Real `db.json` unmutated (`git diff db.json` empty).
+
+---
+
+## ADR-019: Public Idempotency Replay Protection, Production Fallback Boundaries, Non-Destructive Workspace Suspension Lifecycle, and Full-Stack Contract Alignment
+
+- **Status**: Accepted
+- **Date**: 2026-11-11
+- **Scope**: `server.ts`, `services/onboarding/register-tenant.ts`, `omni-agent-ui` React integration, `scripts/test-automatic-onboarding.ts`, `scripts/e2e-live-fullstack.ts`
+
+### Context
+
+Following the implementation of automatic company workspace onboarding in Task 10, several critical multi-tenant SaaS security vulnerabilities and frontend contract mismatches required resolution before full-stack validation:
+
+1. **Public Idempotency Key Replay Vulnerability**:
+   The previous `idempotency-key` handling re-minted a live session bearer token and returned the company administrator profile to any caller presenting the same key. This created a high-severity privilege escalation risk where an unauthenticated attacker or adversary could hijack an existing company's active session by reusing or guessing an idempotency key.
+2. **Implicit Production Fallbacks**:
+   `services/onboarding/register-tenant.ts` previously caught cloud errors from DynamoDB and S3 and fell back to in-memory mock structures without failing closed when running in production mode (`NODE_ENV === "production"`).
+3. **Destructive Workspace Deletion**:
+   `DELETE /api/registrations/:id` previously purged registration records from `db.json` but left DynamoDB tables, in-memory caches, and S3 knowledge base prefixes active, creating orphaned cloud partitions and destroying audit trails.
+4. **Hardcoded Frontend Endpoints**:
+   Multiple frontend views (`Register.tsx`, `OrganizationManagement.tsx`, `Agents.tsx`, `Notifications.tsx`, `Channels.tsx`, `ToolsManagement.tsx`, `HostedChatWidget.tsx`) hardcoded `http://localhost:3001` instead of consuming `ENV.API_BASE_URL`.
+
+### Decision
+
+1. **Idempotency Fingerprint Binding & Token Stripping (Stage 2.A)**:
+   - Every registration with an `idempotency-key` computes a SHA-256 request payload fingerprint: `crypto.createHash("sha256").update(`${cleanSlug}#${rawEmail}#${rawCompanyName}`).digest("hex")`.
+   - The key, fingerprint, and a 24-hour expiration timestamp (`idempotencyExpiresAt`) are persisted.
+   - An adversarial request presenting an existing key with a different payload is rejected with `409 Conflict` (idempotency key collision).
+   - An unauthenticated replay presenting an identical key and fingerprint returns `200 OK` with sanitized registration metadata, but **never** mints or returns a bearer token. It sets `nextAction: "LOGIN_REQUIRED"`, requiring credential authentication via `/api/auth/login`.
+2. **Production Fail-Closed Boundaries (Stage 2.B & 2.C)**:
+   - When `NODE_ENV === "production"` or `ALLOW_MOCK_AWS !== "true"`, `register-tenant.ts` disallows in-memory fallback. If DynamoDB or S3 operations fail, provisioning fails closed with HTTP 502 without modifying state.
+   - Cross-process uniqueness is guaranteed on DynamoDB via `ConditionExpression: "attribute_not_exists(tenantId)"`.
+   - Production error messages are sanitized to prevent cloud configuration leakage.
+3. **Production-Facing Activation Boundary (Stage 2.D)**:
+   - When `REQUIRE_EMAIL_VERIFICATION === "true"` or `NODE_ENV === "production"`, newly provisioned workspaces enter `provisioningStatus: "AWAITING_VERIFICATION"` and return `nextAction: "EMAIL_VERIFICATION_REQUIRED"`. Active session tokens are not minted prior to identity confirmation.
+   - Local development mode (`NODE_ENV !== "production"` and `ALLOW_MOCK_AUTH === "true"`) maintains immediate token issuance for seamless local DX.
+4. **Non-Destructive Workspace Suspension Lifecycle (Stage 2.E)**:
+   - `DELETE /api/registrations/:id` transitions workspaces to `status: "Suspended"` and `provisioningStatus: "SUSPENDED"`.
+   - Synchronizes `inMemoryTenants` and DynamoDB tenant status to `"suspended"`.
+   - Preserves all cloud partitions, S3 documents, and audit metadata.
+   - Blocks subsequent authentication attempts via `POST /api/auth/login` with `403 Forbidden`.
+5. **Full-Stack React Contract Alignment (Stage 3 & 4)**:
+   - All frontend components updated to utilize `ENV.API_BASE_URL`.
+   - `Register.tsx` dynamically responds to `token`, `LOGIN_REQUIRED`, and `EMAIL_VERIFICATION_REQUIRED`.
+   - Super Admin Organization Management safely excludes suspended workspaces from active tabs.
+   - Executed live full-stack E2E suite (`scripts/e2e-live-fullstack.ts`) verifying live backend (port 3001) and frontend (port 5173).
+
+### Verification
+
+- Backend regression harness: 155/155 assertions passed across 12 suites, twice consecutively (exit code 0).
+- Frontend production build: Vite production bundle built in 603ms with 0 errors.
+- Frontend typecheck: `npx tsc --noEmit` exited with code 0.
+- Live full-stack E2E suite: 23/23 assertions passed live over real HTTP (exit code 0).
+- Immutability check: `git diff db.json` is completely clean.
+
+---
+
+## ADR-020: Supervisor MVP Feature Reconciliation, Native TypeScript AI Runtime Architecture & Amazon Bedrock Converse Integration
+
+- **Status**: Accepted
+- **Date**: 2026-11-11
+- **Scope**: `services/ai-runtime/`, `server.ts`, `package.json`, `scripts/test-ai-runtime.ts`
+
+### Context
+
+Prior to Task 12, the Omni Channel Platform possessed a verified SaaS control plane, automatic workspace onboarding, and robust tenant isolation. However, the AI conversation execution path was only stubbed with static specialist mocks (`agents/specialists/billing`, `usage`, `support`). 
+
+Supervisor Tharusha's authoritative customer-engagement MVP was developed in Python/AWS SAM (`origin/feature/customer-agent-unified:customer-agent-mvp-source/`) featuring:
+1. Amazon Bedrock `Converse` API invocation with configurable foundation models (`anthropic.claude-3-sonnet`, `amazon.nova-lite-v1:0`, etc.).
+2. Bedrock Guardrails propagation (`guardrailIdentifier`, `guardrailVersion`).
+3. Short-term multi-turn conversation memory (last 12 turns) partitioned by `sessionId`.
+4. Tenant-scoped Knowledge Base vector retrieval with shared-KB tenant filtering (`equals: { key: "tenant_id", value: agent.tenantId }`).
+5. Allowlisted tool execution (OpenAPI HTTPS endpoints and MCP JSON-RPC 2.0 with SigV4/secret headers).
+6. Intent routing (`billing`, `technical`, `sales`, `lead`, `general`) and dynamic lead form triggers.
+7. Customer human handoff regex detection (`\b(human|person|representative|live agent)\b`) and session escalation (`HANDOFF_REQUESTED`).
+8. Public agent profile resolution and DynamoDB session management.
+
+Pubudini's branch had checked in the supervisor's Python source under `customer-agent-mvp-source/`, but had not integrated the real Bedrock conversation orchestrator into the TypeScript server runtime.
+
+### Architectural Decision
+
+We evaluated two architectural integration paths:
+1. **Separately deployed Python agent service behind a TypeScript gateway**:
+   - *Drawbacks*: Requires managing dual runtimes (Node.js + Python 3.12), cross-process HTTP serialization latency, duplicated authentication middleware, separate CI/CD environments, and complex Docker multi-container local testing.
+2. **Native TypeScript AWS Bedrock SDK adaptation adapted from Python reference logic** (SELECTED):
+   - *Advantages*:
+     - Single unified runtime aligning with the verified TypeScript control plane and Express server.
+     - 100% logic and formula fidelity to supervisor's `bedrock_service.py`, `orchestrator.py`, `tool_executor.py`, and `repository.py`.
+     - Direct deterministic mock adapter (`DeterministicMockBedrockAdapter`) enabling fast, offline, reliable CI/CD testing without calling live AWS.
+     - Strict production fail-closed boundaries: in `NODE_ENV === "production"`, mock mode is strictly prohibited and fails closed.
+     - Direct integration with `TenantContext`, `LocalSessionTokenService`, and DynamoDB DocumentClient.
+
+### Implementation Details
+
+1. **AI Runtime Domain Modules (`services/ai-runtime/`)**:
+   - `types.ts`: Strictly-typed data models for `AgentConfig`, `PublicMapping`, `ConversationSession`, `ChatMessage`, `ToolDefinition`, `FormDefinition`, and `TurnResult`.
+   - `agent-repository.ts`: Repository managing public URL mappings, agent configs, sessions, and messages with transparent DynamoDB DocumentClient backing and in-memory test fallback.
+   - `bedrock-provider.ts`: `IBedrockRuntime` provider interface with two concrete implementations:
+     - `AwsBedrockRuntimeAdapter`: Uses `@aws-sdk/client-bedrock-runtime` (`ConverseCommand`). Executes 4-turn tool use loop, applies guardrails, configures inference settings, and handles timeouts/errors.
+     - `DeterministicMockBedrockAdapter`: Deterministic offline mock engine for local testing.
+     - `getBedrockRuntime()`: Factory enforcing fail-closed behavior in production.
+   - `knowledge-retriever.ts`: Multi-tier tenant-scoped KB retriever. Enforces shared-KB vector filtering, dedicated KB tenant tag verification, and S3 tenant partition scoping. Guarantees explicit empty KB behavior (no cross-tenant leakage).
+   - `tool-executor.ts`: Strict tool allowlist enforcement (`agent.tools`). Defends against prototype pollution, validates HTTPS-only URLs without embedded credentials, clamps timeouts (2-25s), and executes API / MCP calls safely.
+   - `orchestrator.ts`: Conversation orchestrator porting supervisor's keyword scoring, handoff detection, system prompt compilation with untrusted input boundaries (<180 words, no prompt leakage), dynamic lead form triggers, and multi-turn execution.
+2. **Server Endpoints (`server.ts`)**:
+   - Public Chat API: `GET /v1/public/agents/:key`, `POST /v1/public/sessions`, `POST /v1/public/sessions/:id/messages`, `GET /v1/public/sessions/:id/messages`, `POST /v1/public/sessions/:id/feedback`.
+   - Admin Management: `GET|POST /api/dev/admin/agents`, `GET /api/dev/admin/agents/:id`, `POST /api/dev/admin/agents/:id/publish`, `GET|POST /api/dev/admin/knowledge-bases`, `GET|POST /api/dev/admin/tools`.
+   - Hosted Chat URL Resolver: `GET /api/resolve-chat-url` dynamically resolves published agents from `agentRepository`.
+3. **Automated Verification**:
+   - Authoring `scripts/test-ai-runtime.ts` covering 32 distinct assertions across resolution, loading, cross-tenant denial, Bedrock converse, fail-closed boundaries, KB isolation, multi-turn memory, tools, and handoffs.
+
+### Verification
+
+- AI Runtime test suite (`scripts/test-ai-runtime.ts`): 32/32 assertions passed (exit code 0).
+- Full 13-suite regression test harness (`npm test`): 187/187 assertions passed across all 13 suites, executed twice consecutively with exit code 0.
+- TypeScript typecheck (`npx tsc --noEmit`): 0 errors.
+- Production build (`npm run build`): 0 errors.
+- Terraform configuration (`terraform -chdir=infra validate`): Clean / valid.
+- Real database immutability: Tracked `db.json` unmutated (`git diff db.json` empty).
+
+---
+
+## ADR-021: AI Runtime Security Hardening: Anti-Hijacking Session Tokens, SSRF Defense, and Suspended Tenant Gating
+
+- **Status**: Accepted
+- **Date**: 2026-11-11
+- **Scope**: AI Runtime Security, Public Chat Session Tokens, SSRF & Network Boundary Defense, Suspended Tenant Gating, Test Harness Audit (Task 13)
+
+### Context
+
+Following the integration of supervisor Tharusha's Bedrock AI runtime in Task 12, an in-depth security and regression review was conducted to address the following potential security exposures and discrepancies:
+1. **Test-Count Accounting Discrepancy**: Task 11 established 155 assertions across 12 suites. Task 12 added 32 assertions (summing to 187 executed assertions across 13 suites). However, the summary table in the Task 12 report markdown had a transcription discrepancy summing to 177 assertions due to manual count transcription errors in `test-onboarding.ts` (6 vs 24), `test-router.ts` (10 vs 4), and `test-ui-api-server.ts` (11 vs 9). Source-level audit was required to confirm exact assertion execution and ensure no security tests were lost.
+2. **Public Chat Session Anti-Hijacking**: Previously, public chat sessions relied on predictable session IDs without cryptographic proof of ownership. Any party knowing or guessing a `sessionId` could inject messages or inspect chat history.
+3. **SSRF and External Tool Execution**: AI runtime external tools could theoretically be misconfigured to target loopback (`127.0.0.1`), link-local metadata endpoints (`169.254.169.254` IMDS), or internal RFC 1918 networks, or follow HTTP redirects.
+4. **Suspended Tenant Public API Gating**: When a tenant workspace was suspended via the control plane, public agent resolution and public chat sessions were not strictly checking tenant workspace status, potentially permitting chat interaction with suspended tenant assistants.
+5. **Production Mock Mode Fail-Closed Enforcement**: Ensuring that neither Bedrock mock mode nor external tools can run in production without explicit configuration.
+
+### Architectural Decisions
+
+1. **Cryptographic Session Token Anti-Hijacking**:
+   - Every public conversation session generates a cryptographically random `sessionId` (128-bit) and a separate high-entropy `sessionToken` (`stk_` + 192-bit hex).
+   - Only the SHA-256 hash (`sessionSecretHash`) is stored in the database.
+   - All subsequent session endpoints (`POST /v1/public/sessions/:id/messages`, `GET /v1/public/sessions/:id/messages`, `POST /v1/public/sessions/:id/feedback`) require caller proof of ownership via `x-session-token` header, Bearer token, query parameter, or JSON body.
+   - Validation uses constant-time comparison (`crypto.timingSafeEqual`) to prevent timing side-channel attacks.
+   - Rate limiting is enforced on session creation (60 req/min) and session messages (120 req/min).
+
+2. **SSRF and Protocol Boundary Defense (`tool-executor.ts`)**:
+   - `isRestrictedHostOrIp()` comprehensively validates target hostnames and IP addresses against:
+     - IPv4 loopback (`127.0.0.0/8`, `localhost`)
+     - Link-local and AWS EC2 IMDS metadata (`169.254.0.0/16`, `instance-data`, `metadata`)
+     - RFC 1918 private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+     - Carrier-grade NAT (`100.64.0.0/10`)
+     - Current/zero network (`0.0.0.0/8`) and broadcast (`255.255.255.255`)
+     - IPv6 loopback (`::1`), unspecified (`::`), and link-local/unique local (`fe80:`, `fc`, `fd`)
+   - HTTPS protocol is strictly enforced; plain HTTP and embedded credentials (`user:pass@host`) are rejected.
+   - HTTP 3xx redirects are prohibited and immediately rejected.
+   - Tool response payload sizes are clamped to a 256KB maximum buffer.
+   - Read-only tools (`readOnly: true`) strictly reject mutating HTTP methods (`DELETE`, `PUT`, `PATCH`).
+   - In production (`NODE_ENV === "production"`), tool execution fails closed unless explicitly enabled via `EXTERNAL_TOOLS_ENABLED=true`.
+
+3. **Suspended Tenant Verification on Public Endpoints**:
+   - `GET /v1/public/agents/:key`, `POST /v1/public/sessions`, and `POST /v1/public/sessions/:id/messages` verify that the owning tenant has `status === "active"`.
+   - Inactive or suspended workspaces return `403 Forbidden` (`Tenant workspace is suspended or inactive`).
+
+4. **Test-Count Discrepancy Resolution & Adversarial Verification**:
+   - Line-by-line audit verified that no assertions were dropped:
+     - Task 11 baseline: 155 assertions across 12 suites.
+     - Task 12 baseline: 187 assertions across 13 suites (+32 in `test-ai-runtime.ts`).
+     - Task 13 baseline: 204 assertions across 13 suites (+17 adversarial assertions added in `test-ai-runtime.ts` covering anti-hijacking, SSRF, suspended tenant gating, and fail-closed policies).
+   - All 204 assertions verified passing across two consecutive test runs.
+
+### Verification Results
+
+- `scripts/test-ai-runtime.ts`: 49/49 assertions passed (exit code 0).
+- `npm test`: 204/204 assertions passed across all 13 suites, twice consecutively (exit code 0).
+- TypeScript typecheck (`npx tsc --noEmit`): 0 errors.
+- Production build (`npm run build`): 0 errors.
+- Terraform configuration (`terraform -chdir=infra validate`): Clean / valid.
+- Frontend build (`omni-agent-ui`): `npm run build` and `npx tsc --noEmit` 0 errors.
+- Real database immutability: Tracked `db.json` unmutated (`git diff db.json` clean).
+
+
+
