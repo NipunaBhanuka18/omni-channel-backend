@@ -1664,15 +1664,6 @@ app.post(["/api/dev/admin/agents", "/v1/admin/agents", "/api/agents"], ...requir
   if (body.tenantId && body.tenantId !== tenantId) {
     return res.status(403).json({ success: false, error: "Tenant mismatch in agent payload" });
   }
-  // Ported agent-tool surface: an agent's display name must resolve to the
-  // caller's own tenant (shared tenant inbox, no cross-tenant agents).
-  if (req.path === "/api/dev/admin/agents") {
-    const displayName =
-      typeof body.displayName === "string" ? body.displayName : typeof body.name === "string" ? body.name : undefined;
-    if (typeof displayName === "string" && displayName.toLowerCase() !== tenantId) {
-      return res.status(400).json({ success: false, error: "Agent display name must match the current tenant." });
-    }
-  }
   const validatedFaq = validatePreviewFaq(body.previewFaq);
   if (validatedFaq === null) {
     return res.status(400).json({ success: false, error: "Each previewFaq item must include both question and answer" });
